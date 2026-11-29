@@ -23,6 +23,7 @@ import { obtenerCatalogo, invalidarCatalogo } from './services/rbac/catalogo.js'
 import { calcularPermisosEfectivos, invalidarUsuario, invalidarTodosLosUsuarios } from './services/rbac/resolver.js';
 import { requirePermiso } from './services/rbac/middleware.js';
 import { validarEstadoHumano } from './services/cumplidos/dominioEstados.js';
+import { obtenerInspeccionConsolidada } from './services/integraciones/inspeccionConsolidada.js';
 
 // ─── TIMEOUT EN LLAMADAS SALIENTES (Hotfix RC v1.0) ────────────────────
 // Ninguna llamada a ControlT ni a Supabase tenía timeout — una respuesta
@@ -1673,6 +1674,56 @@ app.get('/api/viajes/:tripNumber', requireErpAuth, requirePermiso('viajes:listar
     fecha_evento:     detalle.fecha_evento,
     sincronizado_en:  detalle.soap_sincronizado_en || null,
   });
+});
+
+// ─── INTEGRACIÓN PORTAL V2 — INSPECCIONES (contrato nuevo, no reemplaza nada) ──
+// GET /api/integraciones/inspecciones/:manifiesto — objeto consolidado para que
+// Portal V2 cree/recupere la inspección vehicular de un viaje, activo o
+// finalizado. Reutiliza exactamente los mismos mecanismos ya existentes:
+// requireErpAuth + requirePermiso('viajes:listar', ...) (mismo gate que
+// /api/viajes/:tripNumber) y tripService.getTripDetail como única autoridad
+// SOAP. No modifica /api/viajes ni /api/cumplidos — endpoint nuevo, aislado.
+//
+// NOTA DE ARQUITECTURA (ver docblock de inspeccionConsolidada.js): el
+// parámetro se llama "manifiesto" porque así lo pide el contrato con Portal
+// V2 (que confirmó ins_number_manifest = trip_number), pero NO es el mismo
+// campo que cumplidos.manifiesto/number_order de Dash — ese se devuelve
+// aparte como numero_orden_controlt, nunca como clave de búsqueda.
+//
+// LIMITACIÓN DE ARQUITECTURA CONOCIDA (no resuelta aquí, fuera de alcance):
+// requireErpAuth acepta X-Internal-Api-Key para llamadas servicio-a-servicio,
+// pero en esa ruta req.erpUserId queda null, y requirePermiso() falla-cerrado
+// (403) sin identidad JWT verificada — el mismo límite que ya tiene
+// /api/viajes/:tripNumber hoy. Si Portal V2 va a consumir este endpoint sin
+// una sesión de usuario ERP real, hace falta decidir un mecanismo de
+// autenticación servicio-a-servicio compatible con RBAC (usuario/rol ERP
+// dedicado, o una vía de bypass explícita) — decisión de integración
+// pendiente, no tomada unilateralmente en esta tarea.
+app.get('/api/integraciones/inspecciones/:manifiesto', requireErpAuth, requirePermiso('viajes:listar', { sbFetch }), async (req, res) => {
+  const manifiesto = String(req.params.manifiesto || '').trim();
+  if (!manifiesto) {
+    return res.status(400).json({ error: { code: 'INVALID_MANIFIESTO', mensaje: 'Número de manifiesto requerido' } });
+  }
+
+  try {
+    const resultado = await obtenerInspeccionConsolidada(manifiesto, {
+      cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono,
+    });
+
+    if (!resultado.encontrado) {
+      return res.status(404).json({
+        error: {
+          code: 'MANIFIESTO_NO_ENCONTRADO',
+          mensaje: `No se encontró ningún viaje activo ni finalizado para el manifiesto ${manifiesto}`,
+        },
+      });
+    }
+
+    res.json(resultado);
+  } catch (err) {
+    console.error(`❌ GET /api/integraciones/inspecciones/${manifiesto}:`, err.message);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', mensaje: err.message } });
+  }
 });
 
 // GET /api/cumplidos — viajes finalizados desde Supabase (tabla cumplidos).

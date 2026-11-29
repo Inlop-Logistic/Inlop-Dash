@@ -1,0 +1,216 @@
+/**
+ * services/integraciones/inspeccionConsolidada.js
+ *
+ * Contrato de integración Inlop-Dash → Portal V2: dado un número de
+ * manifiesto, consolida en un solo objeto todo lo que Portal V2 necesita
+ * para crear/recuperar la inspección vehicular asociada — para viajes
+ * tanto ACTIVOS como FINALIZADOS.
+ *
+ * ── NOTA DE ARQUITECTURA (colisión de nombres "manifiesto") ─────────────────
+ * Dash tiene su PROPIO campo `manifiesto` en la tabla `cumplidos` (alias de
+ * `number_order` de ControlT) — DISTINTO del `trip_number`/`codigo_controlt`.
+ * Portal V2, en una auditoría previa, confirmó como regla funcional que su
+ * propio `ins_number_manifest = trip_number` (NO el `number_order`/
+ * `cumplidos.manifiesto` de Dash). Este módulo busca y resuelve TODO por
+ * TRIP_NUMBER — el parámetro se llama "manifiesto" únicamente porque así lo
+ * nombra el contrato con Portal V2. El `cumplidos.manifiesto`/`number_order`
+ * real de Dash se devuelve aparte, en `numero_orden_controlt`, y NUNCA se usa
+ * como clave de búsqueda. Si Portal V2 alguna vez necesitara buscar por el
+ * otro número, este contrato debe revisarse explícitamente — no asumir
+ * equivalencia entre ambos.
+ *
+ * ── FUENTES (todas inyectadas, sin acceso directo a red/DB desde aquí) ──────
+ *   - cache:          { viajes: { data: [...] } } — Resume en memoria (activos).
+ *   - sbFetch:        adaptador Supabase REST ya usado en todo el backend.
+ *   - getTripDetail:  única autoridad SOAP/ControlT (tripService.js) — ya
+ *                      cubre activos y finalizados vía su propia caché en
+ *                      cumplidos.soap_*; este módulo no reimplementa SOAP.
+ *   - controltSbFetch: adaptador sbFetch que getTripDetail requiere.
+ *   - extraerTelefono: normalizador ya usado en syncCumplidos/mapSolicitud.
+ *
+ * NO escribe en ninguna tabla. NO crea ni modifica nada en Portal V2 (fuera
+ * de alcance de esta tarea). NO envía tipo_vehiculo (lo selecciona el
+ * conductor en Portal V2) ni ningún campo tipo_operacion.
+ *
+ * `planificado_por` se devuelve tal cual lo expone SOAP (usuario de ControlT
+ * que planilló la orden), marcado explícitamente como identidad NO
+ * verificada — nunca debe usarse como creador de la inspección sin validar
+ * su correspondencia con `users.cedula` en Portal V2 (responsabilidad de
+ * Portal V2, fuera de alcance aquí).
+ */
+
+/**
+ * @param {string} manifiesto — en realidad trip_number/codigo_controlt (ver nota arriba).
+ * @param {{
+ *   cache: { viajes: { data: Array<object> } },
+ *   sbFetch: Function,
+ *   getTripDetail: Function,
+ *   controltSbFetch: Function,
+ *   extraerTelefono: Function,
+ * }} deps
+ * @returns {Promise<{encontrado: false} | object>}
+ */
+export async function obtenerInspeccionConsolidada(manifiesto, deps) {
+  const { cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono } = deps;
+
+  const incidencias = [];
+  const trazabilidad = {};
+
+  // ── 1. ¿Activo? (Resume en memoria) ──
+  const viajeActivo = (cache?.viajes?.data || []).find(
+    v => String(v.trip_number) === String(manifiesto)
+  ) || null;
+
+  // ── 2. ¿Existe fila en cumplidos? (activo reciente o finalizado) ──
+  const cumplidoRows = await sbFetch(
+    `/cumplidos?id=eq.${encodeURIComponent(manifiesto)}` +
+    `&select=id,manifiesto,placa,conductor,conductor_tel,cliente,empresa_cliente_id,` +
+    `origen,destino,estado_controlt,estado_cumplido,fecha_viaje,fecha_finalizacion,soap_paradas` +
+    `&limit=1`
+  );
+  const cumplido = cumplidoRows?.[0] || null;
+
+  if (!viajeActivo && !cumplido) {
+    return { encontrado: false };
+  }
+
+  const estado_viaje = viajeActivo ? 'activo' : 'finalizado';
+  trazabilidad.estado_viaje = viajeActivo ? 'cache.viajes.data (Resume)' : 'cumplidos';
+
+  // ── 3. SOAP/ControlT — única autoridad, cubre activos y finalizados ──
+  let detalle = null;
+  try {
+    detalle = await getTripDetail(String(manifiesto), { sbFetch: controltSbFetch });
+    trazabilidad.soap = 'tripService.getTripDetail';
+  } catch (err) {
+    incidencias.push({ campo: 'soap', motivo: 'no_disponible', detalle: err.message });
+  }
+
+  // ── 4. Solicitud asociada (mismo patrón que GET /api/programacion/:id/solicitud) ──
+  const SOL_SELECT = [
+    'id', 'codigo_solicitud', 'external_ref', 'canal',
+    'empresa_cliente_id', 'agencia_id', 'agencia_nombre', 'estado',
+  ].join(',');
+  const sols = await sbFetch(
+    `/solicitudes?controlt_trip_number=eq.${encodeURIComponent(manifiesto)}&limit=1&select=${SOL_SELECT}`
+  );
+  const solicitud = sols?.[0] || null;
+  if (solicitud) {
+    trazabilidad.solicitud = 'solicitudes.controlt_trip_number';
+  } else {
+    incidencias.push({ campo: 'solicitud', motivo: 'sin_solicitud_asociada' });
+  }
+
+  // ── 5. Cliente: id + nombre ──
+  const empresaClienteId = solicitud?.empresa_cliente_id || cumplido?.empresa_cliente_id || null;
+  let clienteNombre = null;
+  if (empresaClienteId) {
+    const emp = await sbFetch(
+      `/empresas_cliente?id=eq.${encodeURIComponent(empresaClienteId)}&select=id,razon_social&limit=1`
+    );
+    clienteNombre = emp?.[0]?.razon_social || null;
+    trazabilidad.cliente = solicitud?.empresa_cliente_id
+      ? 'solicitudes.empresa_cliente_id → empresas_cliente'
+      : 'cumplidos.empresa_cliente_id → empresas_cliente';
+  } else if (cumplido?.cliente) {
+    // Nombre de cliente persistido como texto libre (resuelto por
+    // syncCumplidos), sin id de empresas_cliente confirmado.
+    clienteNombre = cumplido.cliente;
+    trazabilidad.cliente = 'cumplidos.cliente (texto libre, sin id)';
+    incidencias.push({ campo: 'cliente.id', motivo: 'solo_nombre_libre_sin_id_resuelto' });
+  } else {
+    incidencias.push({ campo: 'cliente', motivo: 'sin_cliente_resuelto' });
+  }
+  if (!empresaClienteId && !cumplido?.cliente) {
+    incidencias.push({ campo: 'cliente.id', motivo: 'no_disponible' });
+  }
+
+  // ── 6. Placa y conductor: Resume si está activo, cumplidos si no ──
+  const placa = viajeActivo?.license_plate || cumplido?.placa || null;
+  if (!placa) incidencias.push({ campo: 'vehiculo.placa', motivo: 'no_disponible' });
+  trazabilidad.vehiculo_placa = viajeActivo?.license_plate
+    ? 'cache.viajes.data'
+    : (cumplido?.placa ? 'cumplidos.placa' : null);
+
+  const conductorNombre = viajeActivo?.driver_name || cumplido?.conductor || detalle?.conductor_nombre || null;
+  if (!conductorNombre) incidencias.push({ campo: 'conductor.nombre', motivo: 'no_disponible' });
+
+  const conductorTelefono = viajeActivo
+    ? (extraerTelefono(viajeActivo.driver_phone, viajeActivo.full_driver) || null)
+    : (cumplido?.conductor_tel || null);
+  if (!conductorTelefono) incidencias.push({ campo: 'conductor.telefono', motivo: 'no_disponible' });
+
+  // Cédula del conductor: NUNCA asumir que viene poblada. Única fuente
+  // posible es SOAP (tripMapper ya la intenta extraer); en la práctica rara
+  // vez está presente. Si falta, se devuelve null explícito + incidencia —
+  // nunca se infiere ni se fabrica.
+  const conductorCedula = detalle?.conductor_cedula || null;
+  if (!conductorCedula) {
+    incidencias.push({ campo: 'conductor.cedula', motivo: 'no_confirmado_por_ninguna_fuente' });
+  }
+
+  // ── 7. Ruta ──
+  const origen = viajeActivo?.city_origin || cumplido?.origen || null;
+  const destino = viajeActivo?.city_destination || cumplido?.destino || null;
+  if (!origen) incidencias.push({ campo: 'ruta.origen', motivo: 'no_disponible' });
+  if (!destino) incidencias.push({ campo: 'ruta.destino', motivo: 'no_disponible' });
+
+  // ── 8. Mercancía: descripciones reales de producto (nunca códigos) ──
+  // paradas (SOAP en vivo) o cumplidos.soap_paradas (histórico persistido)
+  // tienen la MISMA forma (tripMapper.mapParada/mapProducto) — productos[].descripcion
+  // ya viene mapeada desde description_product/Descripcion/NombreProducto,
+  // nunca desde un código.
+  const paradasFuente = detalle?.paradas || cumplido?.soap_paradas || [];
+  const descripciones = Array.from(new Set(
+    (Array.isArray(paradasFuente) ? paradasFuente : [])
+      .flatMap(p => (Array.isArray(p?.productos) ? p.productos : []))
+      .map(pr => pr?.descripcion)
+      .filter(d => typeof d === 'string' && d.trim() !== '')
+  ));
+  if (descripciones.length === 0) {
+    incidencias.push({ campo: 'mercancia.descripciones', motivo: 'sin_descripcion_producto' });
+  }
+  trazabilidad.mercancia = detalle?.paradas ? 'SOAP (vivo o caché fresca)' : (cumplido?.soap_paradas ? 'cumplidos.soap_paradas (histórico)' : null);
+
+  return {
+    encontrado: true,
+    manifiesto: String(manifiesto),
+    trip_number: viajeActivo?.trip_number || cumplido?.id || String(manifiesto),
+    numero_orden_controlt: cumplido?.manifiesto || viajeActivo?.number_order || null,
+    estado_viaje,
+    cliente: {
+      id: empresaClienteId,
+      nombre: clienteNombre,
+    },
+    vehiculo: {
+      placa,
+      // tipo deliberadamente ausente: lo selecciona el conductor en Portal V2.
+    },
+    conductor: {
+      cedula: conductorCedula,
+      nombre: conductorNombre,
+      telefono: conductorTelefono,
+    },
+    ruta: {
+      origen,
+      destino,
+    },
+    mercancia: {
+      descripciones,
+    },
+    planificado_por: detalle?.planificado_por ? {
+      username_soap: detalle.planificado_por.username ?? null,
+      fullname_soap: detalle.planificado_por.fullname ?? null,
+      identidad_verificada: false,
+      advertencia: 'Usuario de ControlT que planilló la orden, NO el conductor. ' +
+        'No validado contra users.cedula de Portal V2 — nunca usar como creador de la inspección sin esa verificación.',
+    } : null,
+    solicitud: solicitud ? {
+      id: solicitud.id,
+      codigo_solicitud: solicitud.codigo_solicitud,
+      estado: solicitud.estado,
+    } : null,
+    trazabilidad,
+    incidencias,
+  };
+}
