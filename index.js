@@ -22,6 +22,7 @@ import { ejecutarTickScheduler, calcularProgramacionAlGuardar } from './services
 import { obtenerCatalogo, invalidarCatalogo } from './services/rbac/catalogo.js';
 import { calcularPermisosEfectivos, invalidarUsuario, invalidarTodosLosUsuarios } from './services/rbac/resolver.js';
 import { requirePermiso } from './services/rbac/middleware.js';
+import { requireErpOrServicio } from './services/rbac/serviceAuth.js';
 import { validarEstadoHumano } from './services/cumplidos/dominioEstados.js';
 import { obtenerInspeccionConsolidada } from './services/integraciones/inspeccionConsolidada.js';
 
@@ -1679,10 +1680,7 @@ app.get('/api/viajes/:tripNumber', requireErpAuth, requirePermiso('viajes:listar
 // ─── INTEGRACIÓN PORTAL V2 — INSPECCIONES (contrato nuevo, no reemplaza nada) ──
 // GET /api/integraciones/inspecciones/:manifiesto — objeto consolidado para que
 // Portal V2 cree/recupere la inspección vehicular de un viaje, activo o
-// finalizado. Reutiliza exactamente los mismos mecanismos ya existentes:
-// requireErpAuth + requirePermiso('viajes:listar', ...) (mismo gate que
-// /api/viajes/:tripNumber) y tripService.getTripDetail como única autoridad
-// SOAP. No modifica /api/viajes ni /api/cumplidos — endpoint nuevo, aislado.
+// finalizado. No modifica /api/viajes ni /api/cumplidos — endpoint nuevo, aislado.
 //
 // NOTA DE ARQUITECTURA (ver docblock de inspeccionConsolidada.js): el
 // parámetro se llama "manifiesto" porque así lo pide el contrato con Portal
@@ -1690,16 +1688,26 @@ app.get('/api/viajes/:tripNumber', requireErpAuth, requirePermiso('viajes:listar
 // campo que cumplidos.manifiesto/number_order de Dash — ese se devuelve
 // aparte como numero_orden_controlt, nunca como clave de búsqueda.
 //
-// LIMITACIÓN DE ARQUITECTURA CONOCIDA (no resuelta aquí, fuera de alcance):
-// requireErpAuth acepta X-Internal-Api-Key para llamadas servicio-a-servicio,
-// pero en esa ruta req.erpUserId queda null, y requirePermiso() falla-cerrado
-// (403) sin identidad JWT verificada — el mismo límite que ya tiene
-// /api/viajes/:tripNumber hoy. Si Portal V2 va a consumir este endpoint sin
-// una sesión de usuario ERP real, hace falta decidir un mecanismo de
-// autenticación servicio-a-servicio compatible con RBAC (usuario/rol ERP
-// dedicado, o una vía de bypass explícita) — decisión de integración
-// pendiente, no tomada unilateralmente en esta tarea.
-app.get('/api/integraciones/inspecciones/:manifiesto', requireErpAuth, requirePermiso('viajes:listar', { sbFetch }), async (req, res) => {
+// AUTENTICACIÓN (resuelto — ver services/rbac/serviceAuth.js): este endpoint
+// acepta DOS caminos, compuestos por requireErpOrServicio():
+//   1. Servicio autorizado (Portal V2): headers X-Service-Id/X-Service-Key,
+//      validados por secreto propio (PORTAL_V2_SERVICE_KEY) con comparación
+//      en tiempo constante, y permiso de servicio propio
+//      ('integraciones:inspecciones:consultar') — catálogo separado del RBAC
+//      humano, sin tocar req.erpUserId.
+//   2. Usuario ERP humano: exactamente el camino existente, sin cambios
+//      (requireErpAuth + requirePermiso('viajes:listar', ...), igual que
+//      /api/viajes/:tripNumber).
+// Ninguno de los dos caminos modifica requireErpAuth, requirePermiso ni
+// X-Internal-Api-Key — X-Internal-Api-Key sigue sin bypass de RBAC humano en
+// cualquier otra ruta, exactamente como antes.
+app.get('/api/integraciones/inspecciones/:manifiesto', requireErpOrServicio({
+  permisoServicio: 'integraciones:inspecciones:consultar',
+  permisoHumano: 'viajes:listar',
+  requireErpAuth,
+  requirePermiso,
+  deps: { sbFetch },
+}), async (req, res) => {
   const manifiesto = String(req.params.manifiesto || '').trim();
   if (!manifiesto) {
     return res.status(400).json({ error: { code: 'INVALID_MANIFIESTO', mensaje: 'Número de manifiesto requerido' } });
