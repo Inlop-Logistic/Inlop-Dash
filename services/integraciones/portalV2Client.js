@@ -66,11 +66,25 @@ export async function enviarLoteManifiestos(lote, opts) {
   }
 
   let cuerpo = null;
+  const textoRespuesta = await respuesta.text();
   try {
-    const texto = await respuesta.text();
-    cuerpo = texto ? JSON.parse(texto) : null;
+    cuerpo = textoRespuesta ? JSON.parse(textoRespuesta) : null;
   } catch (err) {
-    return { ok: false, status: respuesta.status, resultados: null, error: `Respuesta no-JSON de Portal V2: ${err.message}` };
+    // Portal puede devolver HTML/PHP en caso de un fatal o excepción no serializada.
+    // Guardamos solo una muestra acotada del cuerpo para diagnóstico; nunca headers,
+    // credenciales ni el payload enviado.
+    const muestra = String(textoRespuesta || '')
+      .replace(/<\/?(?:html|head|body|br|b|strong|p|pre|code|div|span)[^>]*>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 700);
+    return {
+      ok: false,
+      status: respuesta.status,
+      resultados: null,
+      error: `Respuesta no-JSON de Portal V2 (HTTP ${respuesta.status}): ${muestra || err.message}`,
+    };
   }
 
   if (!respuesta.ok) {
