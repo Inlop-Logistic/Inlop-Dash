@@ -6681,7 +6681,10 @@ async function tickEnviarManifiestos(origen) {
     const r = await enviarPendientes({ sbFetch });
     if (!r.ok && r.motivo === 'tick_en_curso') return;
     if (r.enviados) {
-      console.log(`[SYNC MANIFIESTOS] (${origen}) enviados: ${r.enviados} | confirmados: ${r.confirmados.length} | fallidos: ${r.fallidos.length}`);
+      const errores = r.fallidos.slice(0, 3)
+        .map(f => `${f.manifiesto}: ${f.error}`)
+        .join(' | ');
+      console.log(`[SYNC MANIFIESTOS] (${origen}) enviados: ${r.enviados} | confirmados: ${r.confirmados.length} | fallidos: ${r.fallidos.length}${errores ? ` | detalle: ${errores}` : ''}`);
     }
   } catch (e) {
     console.error(`[SYNC MANIFIESTOS] (${origen}) Error inesperado al enviar:`, e.message);
@@ -6703,6 +6706,10 @@ async function tickReconciliarManifiestos(origen) {
 // ─── INICIO ─────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
+  const portalV2Url = (process.env.PORTAL_V2_BASE_URL || '').trim();
+  let portalV2Host = 'no configurada';
+  try { portalV2Host = portalV2Url ? new URL(portalV2Url).host : 'no configurada'; } catch (_) { portalV2Host = 'URL inválida'; }
+  console.log(`[SYNC MANIFIESTOS] Runtime | URL configurada: ${Boolean(portalV2Url)} | destino: ${portalV2Host} | DASH_SERVICE_KEY: ${Boolean((process.env.DASH_SERVICE_KEY || '').trim())}`);
   console.log(`🚀 INLOP Torre de Control — Servidor iniciado en puerto ${PORT}`);
   console.log(`📊 Sync: viajes cada 60s | solicitudes cada 65s | planeados cada 5min | reportes automáticos cada 60s`);
 
