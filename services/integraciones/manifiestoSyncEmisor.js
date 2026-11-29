@@ -165,6 +165,7 @@ export async function enviarPendientes(deps) {
     }, { baseUrl, servicioKey, fetchFn });
 
     const confirmados = [];
+    const detallesConfirmacion = [];
     const fallidos = [];
 
     if (!resultadoHttp.ok && !resultadoHttp.resultados) {
@@ -190,6 +191,13 @@ export async function enviarPendientes(deps) {
       if (r && r.estado === 'ok') {
         await marcarConfirmado(f.manifiesto, { sbFetch });
         confirmados.push(f.manifiesto);
+        detallesConfirmacion.push({
+          manifiesto: f.manifiesto,
+          ins_id: r.ins_id ?? null,
+          enlace_publico_generado: Boolean(r.enlace_publico_generado ?? r.enlace_publico),
+          ciclo_creado: r.ciclo_creado ?? null,
+          cambio_identidad: r.cambio_identidad ?? false,
+        });
       } else {
         const detalle = r?.detalle || resultadoHttp.error || 'Portal V2 no confirmó este manifiesto';
         await marcarFallido(f.manifiesto, {
@@ -199,7 +207,7 @@ export async function enviarPendientes(deps) {
       }
     }
 
-    return { ok: true, enviados: filas.length, confirmados, fallidos };
+    return { ok: true, enviados: filas.length, confirmados, detallesConfirmacion, fallidos };
   } finally {
     envioEnCurso = false;
   }
