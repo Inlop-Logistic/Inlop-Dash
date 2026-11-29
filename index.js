@@ -6684,7 +6684,10 @@ async function tickEnviarManifiestos(origen) {
       const errores = r.fallidos.slice(0, 3)
         .map(f => `${f.manifiesto}: ${f.error}`)
         .join(' | ');
-      console.log(`[SYNC MANIFIESTOS] (${origen}) enviados: ${r.enviados} | confirmados: ${r.confirmados.length} | fallidos: ${r.fallidos.length}${errores ? ` | detalle: ${errores}` : ''}`);
+      const confirmaciones = (r.detallesConfirmacion || []).slice(0, 3)
+        .map(c => `${c.manifiesto}: ins_id=${c.ins_id ?? 'n/d'} | enlace=${c.enlace_publico_generado ? 'si' : 'no'} | ciclo_nuevo=${c.ciclo_creado === true ? 'si' : c.ciclo_creado === false ? 'no' : 'n/d'}`)
+        .join(' | ');
+      console.log(`[SYNC MANIFIESTOS] (${origen}) enviados: ${r.enviados} | confirmados: ${r.confirmados.length} | fallidos: ${r.fallidos.length}${confirmaciones ? ` | confirmación: ${confirmaciones}` : ''}${errores ? ` | detalle: ${errores}` : ''}`);
     }
   } catch (e) {
     console.error(`[SYNC MANIFIESTOS] (${origen}) Error inesperado al enviar:`, e.message);
