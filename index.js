@@ -25,6 +25,7 @@ import { requirePermiso } from './services/rbac/middleware.js';
 import { requireErpOrServicio } from './services/rbac/serviceAuth.js';
 import { validarEstadoHumano } from './services/cumplidos/dominioEstados.js';
 import { obtenerInspeccionConsolidada } from './services/integraciones/inspeccionConsolidada.js';
+import { encolarCandidatos, enviarPendientes, reconciliar } from './services/integraciones/manifiestoSyncEmisor.js';
 
 // ─── TIMEOUT EN LLAMADAS SALIENTES (Hotfix RC v1.0) ────────────────────
 // Ninguna llamada a ControlT ni a Supabase tenía timeout — una respuesta
@@ -6640,6 +6641,65 @@ async function tickSchedulerReportes(origen) {
   }
 }
 
+// ─── SINCRONIZACIÓN DASH → PORTAL V2 (INSPECCIONES) ─────────────────────────
+// Tres jobs independientes, mismo patrón que tickSchedulerReportes arriba:
+// toda la lógica vive en services/integraciones/manifiestoSyncEmisor.js (y
+// manifiestoSyncOutbox.js/portalV2Client.js) — aquí solo se inyectan
+// dependencias del proceso y se registra el log. No toca cache.viajes.data
+// ni ninguna lectura/escritura de /api/viajes ni /api/cumplidos: ambos
+// endpoints siguen exactamente igual.
+//
+//   tickEncolarManifiestos  — detecta manifiestos nuevos/cambiados y los
+//                             encola en manifiesto_sync_outbox. Ventana corta
+//                             (60s) para que un cambio llegue a Portal V2
+//                             con poca latencia.
+//   tickEnviarManifiestos   — envía a Portal V2 lo que el outbox marca listo.
+//                             Ventana corta (30s) — el outbox es la única
+//                             fuente de verdad de "qué falta enviar", así
+//                             que correr este tick seguido no duplica nada.
+//   tickReconciliarManifiestos — ventana larga (15min): reabre entregas
+//                             estancadas y vuelve a recorrer una ventana de
+//                             finalizados más amplia, por si una caída del
+//                             proceso hizo que algo nunca se encolara.
+async function tickEncolarManifiestos(origen) {
+  try {
+    const r = await encolarCandidatos({ cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono });
+    if (!r.ok) {
+      if (r.motivo !== 'tick_en_curso') console.warn(`[SYNC MANIFIESTOS] (${origen}) encolar omitido: ${r.motivo}`);
+      return;
+    }
+    if (r.encolados.length || r.errores.length) {
+      console.log(`[SYNC MANIFIESTOS] (${origen}) candidatos: ${r.candidatos} | encolados: ${r.encolados.length} | sin cambios: ${r.sinCambios.length} | errores: ${r.errores.length}`);
+    }
+  } catch (e) {
+    console.error(`[SYNC MANIFIESTOS] (${origen}) Error inesperado al encolar:`, e.message);
+  }
+}
+
+async function tickEnviarManifiestos(origen) {
+  try {
+    const r = await enviarPendientes({ sbFetch });
+    if (!r.ok && r.motivo === 'tick_en_curso') return;
+    if (r.enviados) {
+      console.log(`[SYNC MANIFIESTOS] (${origen}) enviados: ${r.enviados} | confirmados: ${r.confirmados.length} | fallidos: ${r.fallidos.length}`);
+    }
+  } catch (e) {
+    console.error(`[SYNC MANIFIESTOS] (${origen}) Error inesperado al enviar:`, e.message);
+  }
+}
+
+async function tickReconciliarManifiestos(origen) {
+  try {
+    const r = await reconciliar({ cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono });
+    if (!r.ok && r.motivo === 'tick_en_curso') return;
+    if (r.reabiertas?.length) {
+      console.log(`[SYNC MANIFIESTOS] (${origen}) reconciliación — reabiertas: ${r.reabiertas.length}`);
+    }
+  } catch (e) {
+    console.error(`[SYNC MANIFIESTOS] (${origen}) Error inesperado al reconciliar:`, e.message);
+  }
+}
+
 // ─── INICIO ─────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
@@ -6675,4 +6735,9 @@ app.listen(PORT, async () => {
   setInterval(syncSolicitudes,        65 * 1000);
   setInterval(() => tickSchedulerReportes('scheduler'), 60 * 1000);
   setInterval(limpiarGolpesExpirados, 5 * 60 * 1000); // enturnes: limpieza del contador de tasa en memoria
+
+  await tickEncolarManifiestos('inicio-servidor');
+  setInterval(() => tickEncolarManifiestos('scheduler'),     60 * 1000);
+  setInterval(() => tickEnviarManifiestos('scheduler'),      30 * 1000);
+  setInterval(() => tickReconciliarManifiestos('scheduler'), 15 * 60 * 1000);
 });
