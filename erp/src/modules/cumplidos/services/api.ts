@@ -8,6 +8,9 @@ export interface FiltrosCumplidos {
 export interface ResultadoCumplidos {
   data: CumplidoRecord[];
   pagination: { page: number; pageSize: number; total: number; totalPages: number };
+  clientes: string[];
+  tabCounts: Record<string, number>;
+  kpis: { total:number; pendientes:number; finalizados:number; cumplidos:number; liquidados:number; facturados:number };
 }
 function queryCumplidos(f: FiltrosCumplidos, extra = ""): string {
   const params = new URLSearchParams();
