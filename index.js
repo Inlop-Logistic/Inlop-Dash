@@ -1644,6 +1644,8 @@ app.get('/api/cumplidos', requireErpAuth, requirePermiso('cumplidos:listar', { s
     if (req.query.lineaNegocio === 'Carga Seca') filtros.push('or=(tipo_negocio.neq.granel%20liquido,tipo_negocio.is.null)');
     const estadosTab = { pendientes:'pendiente', enRevision:'en_revision', conObservaciones:'con_observaciones', validados:'aprobado', listosFacturacion:'listo_facturacion', rechazados:'rechazado' };
     const estado = estadosTab[req.query.tab];
+    const filtrosComunes = [...filtros];
+    const baseComun = `/cumplidos?select=${select}&order=fecha_viaje.desc,id.desc&${filtrosComunes.join('&')}`;
     if (estado) filtros.push(`estado_documental=eq.${estado}`);
     const base = `/cumplidos?select=${select}&order=fecha_viaje.desc,id.desc&${filtros.join('&')}`;
 
@@ -1697,18 +1699,29 @@ app.get('/api/cumplidos', requireErpAuth, requirePermiso('cumplidos:listar', { s
       const rows = await sbFetch(`${base}&limit=${pageSize}&offset=${(page-1)*pageSize}`);
       if (!rows) throw new Error('Error consultando viajes finalizados');
       const contar = async (extra) => sbFetchCount(`${base}&${extra}&limit=1`);
-      const [pendientes, finalizados, cumplidos, liquidados, clientesRows] = await Promise.all([
-        contar('fecha_finalizacion=is.null'),
-        contar('fecha_finalizacion=not.is.null'),
-        contar('estado_documental=eq.aprobado'),
-        contar('estado_documental=eq.listo_facturacion'),
-        sbFetch('/cumplidos?select=cliente&order=cliente.asc&limit=1000'),
+      const contarComun = async (extra = '') => sbFetchCount(`${baseComun}${extra ? '&' + extra : ''}&limit=1`);
+      const [pendientes, finalizados, cumplidos, liquidados] = await Promise.all([
+        contarComun('fecha_finalizacion=is.null'),
+        contarComun('fecha_finalizacion=not.is.null'),
+        contarComun('estado_documental=eq.aprobado'),
+        contarComun('estado_documental=eq.listo_facturacion'),
       ]);
-      const clientes = [...new Set((clientesRows || []).map(x => (x.cliente || '').split(',')[0].trim()).filter(Boolean))].sort((a,b) => a.localeCompare(b,'es'));
+      const clientesSet = new Set();
+      for (let offset = 0; ; offset += 500) {
+        const clientesRows = await sbFetch(`/cumplidos?select=cliente&order=cliente.asc&limit=500&offset=${offset}`);
+        if (!clientesRows) throw new Error('Error consultando catálogo de clientes');
+        clientesRows.forEach(x => {
+          const nombre = (x.cliente || '').split(',')[0].trim();
+          if (nombre) clientesSet.add(nombre);
+        });
+        if (clientesRows.length < 500) break;
+      }
+      const clientes = [...clientesSet].sort((a,b) => a.localeCompare(b,'es'));
       const tabCounts = {};
       await Promise.all(Object.entries({pendientes:'pendiente',enRevision:'en_revision',conObservaciones:'con_observaciones',validados:'aprobado',listosFacturacion:'listo_facturacion',rechazados:'rechazado'}).map(async ([key,value]) => {
-        tabCounts[key] = await sbFetchCount(`/cumplidos?select=id&estado_documental=eq.${value}`);
+        tabCounts[key] = await contarComun(`estado_documental=eq.${value}`);
       }));
+      tabCounts.todos = await contarComun();
       return res.json({
         data:rows.map(mapear), clientes, tabCounts,
         kpis:{total,pendientes,finalizados,cumplidos,liquidados,facturados:0},
