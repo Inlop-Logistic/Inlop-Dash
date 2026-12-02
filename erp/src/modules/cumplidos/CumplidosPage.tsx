@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   RefreshCw, ClipboardCheck, Clock, AlertCircle, FileDown,
   CheckCircle2, FileStack, Truck, Receipt, Banknote,
@@ -15,6 +15,8 @@ import { exportarCumplidos } from "./services/api";
 
 export function CumplidosPage() {
   const { navPayload } = useNavigationContext();
+  const [exportando, setExportando] = useState(false);
+  const [errorExportacion, setErrorExportacion] = useState<string | null>(null);
 
   const {
     loading, error,
@@ -81,8 +83,15 @@ export function CumplidosPage() {
         icon={<ClipboardCheck className="w-5 h-5" />}
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" icon={<FileDown className="w-3.5 h-3.5" />}
-              onClick={() => exportarCumplidos({ page: pagina, pageSize: tamPagina, busqueda, desde: fechaDesde, hasta: fechaHasta, cliente: clienteFiltro, lineaNegocio: lineaNegocioFiltro, tab: tabActivo })}>
+            <Button variant="outline" size="sm" loading={exportando} icon={<FileDown className="w-3.5 h-3.5" />}
+              onClick={async () => {
+                setExportando(true); setErrorExportacion(null);
+                try {
+                  await exportarCumplidos({ page: 1, pageSize: tamPagina, busqueda, desde: fechaDesde, hasta: fechaHasta, cliente: clienteFiltro, lineaNegocio: lineaNegocioFiltro, tab: tabActivo });
+                } catch (e) {
+                  setErrorExportacion(e instanceof Error ? e.message : "No fue posible exportar los viajes");
+                } finally { setExportando(false); }
+              }}>
               Exportar Excel
             </Button>
             <Button variant="outline" size="sm"
@@ -93,6 +102,8 @@ export function CumplidosPage() {
           </div>
         }
       />
+
+      {errorExportacion && <p role="alert" className="text-[12px]" style={{ color: "var(--inlop-red)" }}>{errorExportacion}</p>}
 
       {/* KPIs */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
