@@ -1,4 +1,5 @@
 import express from "express";
+import ExcelJS from "exceljs";
 import fetch from "node-fetch";
 import cors from "cors";
 import { randomUUID } from "crypto";
@@ -1624,46 +1625,93 @@ app.get('/api/viajes/:tripNumber', requireErpAuth, requirePermiso('viajes:listar
 // Paginación interna para soportar crecimiento indefinido de la tabla.
 app.get('/api/cumplidos', requireErpAuth, requirePermiso('cumplidos:listar', { sbFetch }), async (req, res) => {
   try {
-    // ?limit=N — limita resultados (útil para previews en el wizard de reportes).
-    // Si no se pasa, el comportamiento es el mismo de siempre (sin límite).
+    // Compatibilidad: sin page/pageSize conserva exactamente el contrato legado
+    // consumido por reportes automáticos y previews.
+    const modoPaginado = req.query.page !== undefined || req.query.pageSize !== undefined;
+    const select = 'id,manifiesto,placa,conductor,conductor_tel,cliente,origen,destino,estado_controlt,pct,fecha_viaje,fecha_finalizacion,tipo_negocio,estado_cumplido,tiene_soporte,estado_documental,obs,link_soporte';
+    const filtros = [];
+    const seguro = (v, max = 100) => String(v || '').trim().replace(/[(),.*%_]/g, ' ').replace(/\\s+/g, ' ').slice(0, max);
+    const term = seguro(req.query.busqueda, 80);
+    if (term) {
+      const like = `*${encodeURIComponent(term)}*`;
+      filtros.push(`or=(id.ilike.${like},manifiesto.ilike.${like},placa.ilike.${like},conductor.ilike.${like},conductor_tel.ilike.${like},cliente.ilike.${like},origen.ilike.${like},destino.ilike.${like})`);
+    }
+    const cliente = seguro(req.query.cliente, 120);
+    if (cliente) filtros.push(`cliente=ilike.*${encodeURIComponent(cliente)}*`);
+    if (req.query.desde) filtros.push(`fecha_viaje=gte.${encodeURIComponent(req.query.desde + 'T00:00:00-05:00')}`);
+    if (req.query.hasta) filtros.push(`fecha_viaje=lte.${encodeURIComponent(req.query.hasta + 'T23:59:59.999-05:00')}`);
+    if (req.query.lineaNegocio === 'Carga Líquida') filtros.push('tipo_negocio=eq.granel liquido');
+    if (req.query.lineaNegocio === 'Carga Seca') filtros.push('or=(tipo_negocio.neq.granel liquido,tipo_negocio.is.null)');
+    const estadosTab = { pendientes:'pendiente', enRevision:'en_revision', conObservaciones:'con_observaciones', validados:'aprobado', listosFacturacion:'listo_facturacion', rechazados:'rechazado' };
+    const estado = estadosTab[req.query.tab];
+    if (estado) filtros.push(`estado_documental=eq.${estado}`);
+    const base = `/cumplidos?select=${select}&order=fecha_viaje.desc,id.desc&${filtros.join('&')}`;
+
+    const mapear = r => ({
+      id:r.id, trip_number:r.id, number_order:r.manifiesto || null,
+      company_customer_name:r.cliente || null, license_plate:r.placa || null,
+      driver_name:r.conductor || null, conductor_tel:r.conductor_tel || null,
+      origin_city_name:r.origen || null, destiny_city_name:r.destino || null,
+      state_travel:r.estado_controlt || '', activated_on:r.fecha_viaje || null,
+      created_on:null, fecha_cumplido:r.fecha_finalizacion || null,
+      estado_documental:r.estado_documental || 'pendiente', type_operation:r.tipo_negocio || null,
+      estado_cumplido:r.estado_cumplido || null, tiene_soporte:r.tiene_soporte ?? false,
+      obs:r.obs || null, link_soporte:r.link_soporte || null,
+    });
+
+    if (req.query.export === 'excel') {
+      const rows = [];
+      for (let offset = 0; ; offset += 500) {
+        const batch = await sbFetch(`${base}&limit=500&offset=${offset}`);
+        if (!batch) throw new Error('Error consultando viajes finalizados');
+        rows.push(...batch);
+        if (batch.length < 500) break;
+      }
+      const data = rows.map(mapear);
+      const workbook = new ExcelJS.Workbook();
+      workbook.creator = 'INLOP ERP';
+      const sheet = workbook.addWorksheet('Viajes finalizados');
+      sheet.columns = [
+        {header:'Viaje',key:'trip_number',width:18},{header:'Manifiesto',key:'number_order',width:20},
+        {header:'Fecha viaje',key:'activated_on',width:22},{header:'Placa',key:'license_plate',width:16},
+        {header:'Tipo operación',key:'type_operation',width:20},{header:'Cliente',key:'company_customer_name',width:32},
+        {header:'Origen',key:'origin_city_name',width:24},{header:'Destino',key:'destiny_city_name',width:24},
+        {header:'Conductor',key:'driver_name',width:28},{header:'Teléfono',key:'conductor_tel',width:20},
+        {header:'Estado documental',key:'estado_documental',width:22},{header:'Fecha cumplido',key:'fecha_cumplido',width:22},
+      ];
+      sheet.addRows(data);
+      sheet.getRow(1).font = {bold:true,color:{argb:'FFFFFFFF'}};
+      sheet.getRow(1).fill = {type:'pattern',pattern:'solid',fgColor:{argb:'FF17365D'}};
+      sheet.views = [{state:'frozen',ySplit:1}];
+      sheet.autoFilter = {from:'A1',to:`L${Math.max(1,data.length+1)}`};
+      const buffer = await workbook.xlsx.writeBuffer();
+      res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition',`attachment; filename="viajes_finalizados_${new Date().toISOString().slice(0,10)}.xlsx"`);
+      return res.send(Buffer.from(buffer));
+    }
+
+    if (modoPaginado) {
+      const page = Math.max(1, Number.parseInt(req.query.page,10) || 1);
+      const pageSize = Math.max(10, Math.min(100, Number.parseInt(req.query.pageSize,10) || 50));
+      const total = await sbFetchCount(`${base}&limit=1`);
+      const rows = await sbFetch(`${base}&limit=${pageSize}&offset=${(page-1)*pageSize}`);
+      if (!rows) throw new Error('Error consultando viajes finalizados');
+      return res.json({data:rows.map(mapear),pagination:{page,pageSize,total,totalPages:Math.ceil(total/pageSize)}});
+    }
+
     const limitParam = req.query.limit ? Math.min(Math.max(1, parseInt(req.query.limit, 10) || 500), 500) : null;
     const SB_PAGE = limitParam ?? 500;
     let sbOffset = 0;
     const allRows = [];
     while (true) {
-      const page = await sbFetch(
-        `/cumplidos?select=id,manifiesto,placa,conductor,conductor_tel,cliente,origen,destino,estado_controlt,pct,fecha_viaje,fecha_finalizacion,tipo_negocio,estado_cumplido,tiene_soporte,estado_documental,obs,link_soporte&order=fecha_viaje.desc&limit=${SB_PAGE}&offset=${sbOffset}`
-      );
+      const page = await sbFetch(`/cumplidos?select=${select}&order=fecha_viaje.desc&limit=${SB_PAGE}&offset=${sbOffset}`);
       if (!page || page.length === 0) break;
       allRows.push(...page);
-      if (limitParam && allRows.length >= limitParam) break; // stop early for preview
+      if (limitParam && allRows.length >= limitParam) break;
       if (page.length < SB_PAGE) break;
       sbOffset += SB_PAGE;
     }
-
-    const cumplidos = allRows.map(r => ({
-      id:                    r.id,
-      trip_number:           r.id,
-      number_order:          r.manifiesto  || null,
-      company_customer_name: r.cliente     || null,
-      license_plate:         r.placa       || null,
-      driver_name:           r.conductor     || null,
-      conductor_tel:         r.conductor_tel || null,
-      origin_city_name:      r.origen      || null,
-      destiny_city_name:     r.destino     || null,
-      state_travel:          r.estado_controlt || '',
-      activated_on:          r.fecha_viaje || null,
-      created_on:            null,
-      fecha_cumplido:        r.fecha_finalizacion || null,
-      estado_documental:     r.estado_documental || 'pendiente',
-      type_operation:   r.tipo_negocio    || null,
-      estado_cumplido:  r.estado_cumplido || null,
-      tiene_soporte:    r.tiene_soporte   ?? false,
-      obs:              r.obs             || null,
-      link_soporte:     r.link_soporte    || null,
-    }));
-
-    res.json(cumplidos);
+    return res.json(allRows.map(mapear));
   } catch(e) {
     console.error('❌ Error GET /api/cumplidos:', e.message);
     res.status(500).json({ error: 'Error interno al obtener viajes finalizados' });
