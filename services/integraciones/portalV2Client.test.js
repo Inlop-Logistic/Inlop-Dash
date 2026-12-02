@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { enviarLoteManifiestos } from './portalV2Client.js';
+import { enviarLoteManifiestos, renovarBloque, reportarFalloWhatsapp } from './portalV2Client.js';
 
 function fetchFake({ status = 200, cuerpo = { resultados: [] }, lanza = null } = {}) {
   const llamadas = [];
@@ -36,6 +36,47 @@ test('enviarLoteManifiestos: envía X-Service-Id/X-Service-Key propios de Dash, 
   assert.equal(opts.headers['X-Service-Id'], 'inlop-dash');
   assert.equal(opts.headers['X-Service-Key'], 'secreto-dash');
   assert.equal(opts.method, 'POST');
+});
+
+// ── renovarBloque ────────────────────────────────────────────────────────────
+
+test('renovarBloque: POST a la ruta correcta y traduce la respuesta de Portal V2', async () => {
+  const fetchFn = fetchFake({ cuerpo: { manifiesto: 'IN1', renovado: true, motivo: null, enlace: 'https://portal/tri/xyz', bloque_numero: 3 } });
+  const r = await renovarBloque('IN1', { baseUrl: 'https://portal.example', servicioKey: 'secreto-dash', fetchFn });
+
+  assert.equal(r.ok, true);
+  assert.equal(r.renovado, true);
+  assert.equal(r.enlace, 'https://portal/tri/xyz');
+  assert.equal(r.bloque_numero, 3);
+
+  const [{ url, opts }] = fetchFn.llamadas;
+  assert.equal(url, 'https://portal.example/api/integraciones/inspecciones/IN1/renovar-bloque');
+  assert.equal(opts.headers['X-Service-Key'], 'secreto-dash');
+});
+
+test('renovarBloque: Portal V2 inalcanzable → ok:false, nunca lanza', async () => {
+  const fetchFn = fetchFake({ lanza: new Error('ECONNRESET') });
+  const r = await renovarBloque('IN1', { baseUrl: 'https://portal.example', servicioKey: 'secreto-dash', fetchFn });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /inalcanzable/);
+  assert.equal(r.renovado, null);
+});
+
+// ── reportarFalloWhatsapp ────────────────────────────────────────────────────
+
+test('reportarFalloWhatsapp: POST a la ruta correcta con el cuerpo del reporte', async () => {
+  const fetchFn = fetchFake({ cuerpo: { ok: true } });
+  const r = await reportarFalloWhatsapp(
+    { manifiesto: 'IN1', tipo_evento: 'envio_inicial', telefono: '3001234567', intentos: 20, ultimo_error: 'timeout' },
+    { baseUrl: 'https://portal.example', servicioKey: 'secreto-dash', fetchFn }
+  );
+
+  assert.equal(r.ok, true);
+  const [{ url, opts }] = fetchFn.llamadas;
+  assert.equal(url, 'https://portal.example/api/integraciones/whatsapp/fallos');
+  const body = JSON.parse(opts.body);
+  assert.equal(body.manifiesto, 'IN1');
+  assert.equal(body.ultimo_error, 'timeout');
 });
 
 test('enviarLoteManifiestos: baseUrl no configurada → ok:false, nunca llama a fetch', async () => {

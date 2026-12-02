@@ -91,12 +91,27 @@ export async function marcarEnviado(manifiesto, loteId, { sbFetch }) {
   );
 }
 
-export async function marcarConfirmado(manifiesto, { sbFetch }) {
+/**
+ * `enlacePublico`/`insId` — ver supabase/migrations/
+ * 20261202000001_manifiesto_sync_outbox_enlace.sql: Portal V2 ya los
+ * devuelve por manifiesto (contrato de sincronización sin cambios); aquí
+ * solo se persisten para que whatsappEnvioEmisor.js los lea sin una
+ * segunda llamada a Portal V2. Ambos opcionales — un manifiesto
+ * 'finalizado' confirmado nunca trae enlace_publico.
+ */
+export async function marcarConfirmado(manifiesto, { enlacePublico = null, insId = null } = {}, { sbFetch }) {
   const ahora = new Date().toISOString();
   await sbFetch(
     `/manifiesto_sync_outbox?manifiesto=eq.${encodeURIComponent(manifiesto)}`,
     'PATCH',
-    { estado_entrega: 'confirmado', confirmado_en: ahora, ultimo_error: null, actualizado_en: ahora },
+    {
+      estado_entrega: 'confirmado',
+      confirmado_en: ahora,
+      ultimo_error: null,
+      enlace_publico: enlacePublico,
+      ins_id: insId,
+      actualizado_en: ahora,
+    },
     { 'Prefer': 'return=minimal' }
   );
 }

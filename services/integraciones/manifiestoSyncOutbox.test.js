@@ -153,10 +153,26 @@ test('listarListasParaEnvio: solo pendiente/fallido con backoff ya vencido', asy
 
 test('marcarConfirmado: pone estado_entrega=confirmado y limpia ultimo_error', async () => {
   const sbFetch = crearAlmacenOutbox([{ manifiesto: 'A', estado_entrega: 'enviado', ultimo_error: 'algo' }]);
-  await marcarConfirmado('A', { sbFetch });
+  await marcarConfirmado('A', {}, { sbFetch });
   const fila = await obtenerPorManifiesto('A', { sbFetch });
   assert.equal(fila.estado_entrega, 'confirmado');
   assert.equal(fila.ultimo_error, null);
+});
+
+test('marcarConfirmado: persiste enlace_publico e ins_id cuando Portal V2 los devuelve', async () => {
+  const sbFetch = crearAlmacenOutbox([{ manifiesto: 'A', estado_entrega: 'enviado' }]);
+  await marcarConfirmado('A', { enlacePublico: 'https://portal/tri/xyz', insId: 42 }, { sbFetch });
+  const fila = await obtenerPorManifiesto('A', { sbFetch });
+  assert.equal(fila.enlace_publico, 'https://portal/tri/xyz');
+  assert.equal(fila.ins_id, 42);
+});
+
+test('marcarConfirmado: enlace_publico/ins_id quedan en null para un manifiesto finalizado (sin enlace)', async () => {
+  const sbFetch = crearAlmacenOutbox([{ manifiesto: 'B', estado_entrega: 'enviado' }]);
+  await marcarConfirmado('B', {}, { sbFetch });
+  const fila = await obtenerPorManifiesto('B', { sbFetch });
+  assert.equal(fila.enlace_publico, null);
+  assert.equal(fila.ins_id, null);
 });
 
 test('marcarFallido: incrementa intentos y calcula backoff exponencial creciente', async () => {

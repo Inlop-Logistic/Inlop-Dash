@@ -189,7 +189,10 @@ export async function enviarPendientes(deps) {
     for (const f of filas) {
       const r = resultadosPorManifiesto.get(f.manifiesto);
       if (r && r.estado === 'ok') {
-        await marcarConfirmado(f.manifiesto, { sbFetch });
+        await marcarConfirmado(f.manifiesto, {
+          enlacePublico: r.enlace_publico ?? null,
+          insId: r.ins_id ?? null,
+        }, { sbFetch });
         confirmados.push(f.manifiesto);
         detallesConfirmacion.push({
           manifiesto: f.manifiesto,

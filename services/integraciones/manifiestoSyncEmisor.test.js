@@ -166,6 +166,26 @@ test('enviarPendientes: lote con resultados mixtos marca cada manifiesto según 
   assert.equal(filaB.estado_entrega, 'fallido');
 });
 
+test('enviarPendientes: persiste enlace_publico/ins_id del resultado de Portal V2 en el outbox (para whatsappEnvioEmisor)', async () => {
+  _resetMutexParaTests();
+  const ahora = new Date().toISOString();
+  const sbFetch = crearAlmacen({
+    outbox: [{ manifiesto: 'A', estado_entrega: 'pendiente', proximo_intento_en: ahora, payload: { trip_number: 'A' }, intentos: 0 }],
+  });
+  const fetchFn = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({ resultados: [
+      { manifiesto: 'A', estado: 'ok', enlace_publico: 'https://portal/tri/xyz', ins_id: 77 },
+    ] }),
+  });
+
+  await enviarPendientes({ sbFetch, baseUrl: 'https://portal.example', servicioKey: 'secreto', fetchFn });
+
+  const filaA = await obtenerPorManifiesto('A', { sbFetch });
+  assert.equal(filaA.enlace_publico, 'https://portal/tri/xyz');
+  assert.equal(filaA.ins_id, 77);
+});
+
 test('enviarPendientes: reenvío del mismo lote confirmado ya no aparece (idempotente, no se reenvía lo confirmado)', async () => {
   _resetMutexParaTests();
   const ahora = new Date().toISOString();

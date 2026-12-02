@@ -27,6 +27,13 @@ import { requireErpOrServicio } from './services/rbac/serviceAuth.js';
 import { validarEstadoHumano } from './services/cumplidos/dominioEstados.js';
 import { obtenerInspeccionConsolidada } from './services/integraciones/inspeccionConsolidada.js';
 import { encolarCandidatos, enviarPendientes, reconciliar } from './services/integraciones/manifiestoSyncEmisor.js';
+import {
+  encolarEnviosIniciales,
+  procesarRenovaciones,
+  enviarPendientesWhatsapp,
+  reconciliar as reconciliarWhatsapp,
+} from './services/integraciones/whatsappEnvioEmisor.js';
+import { estaConfigurado as whatsappEstaConfigurado } from './services/whatsapp/whatsappProvider.js';
 
 // ─── TIMEOUT EN LLAMADAS SALIENTES (Hotfix RC v1.0) ────────────────────
 // Ninguna llamada a ControlT ni a Supabase tenía timeout — una respuesta
@@ -6784,6 +6791,87 @@ async function tickReconciliarManifiestos(origen) {
   }
 }
 
+// ─── WHATSAPP AL CONDUCTOR + RENOVACIÓN DE BLOQUE (INSPECCIONES) ───────────
+// Cuatro jobs independientes, mismo patrón que los de SYNC MANIFIESTOS
+// arriba: toda la lógica vive en services/integraciones/whatsappEnvioEmisor.js
+// (y whatsappEnvioOutbox.js/whatsappProvider.js/portalV2Client.js) — aquí
+// solo se inyectan dependencias del proceso y se registra el log.
+//
+//   tickEncolarEnviosWhatsapp    — detecta manifiestos activos ya
+//                                  confirmados por Portal V2 (con teléfono y
+//                                  enlace válidos) y encola el envío inicial.
+//                                  Ventana corta (60s), igual que
+//                                  tickEncolarManifiestos: depende del mismo
+//                                  manifiesto_sync_outbox ya sincronizado.
+//   tickEnviarWhatsapp           — llama al proveedor para lo que el outbox
+//                                  marca listo. Ventana corta (30s).
+//   tickProcesarRenovacionesWhatsapp — le pregunta a Portal V2 (única
+//                                  autoridad) si el bloque de cada
+//                                  manifiesto activo ya venció sus 7 días.
+//                                  Llamarlo seguido es seguro e idempotente
+//                                  (Portal V2 responde renovado:false sin
+//                                  efecto si aún no corresponde) pero la
+//                                  vigencia es de días, no de segundos — 30
+//                                  minutos evita carga innecesaria sin
+//                                  arriesgar la precisión del vencimiento.
+//   tickReconciliarWhatsapp      — ventana larga (15min), igual que
+//                                  tickReconciliarManifiestos: reabre
+//                                  entregas estancadas en 'enviado'.
+async function tickEncolarEnviosWhatsapp(origen) {
+  try {
+    const r = await encolarEnviosIniciales({ sbFetch });
+    if (!r.ok) {
+      if (r.motivo !== 'tick_en_curso') console.warn(`[WHATSAPP INSPECCIONES] (${origen}) encolar omitido: ${r.motivo}`);
+      return;
+    }
+    if (r.encolados.length) {
+      console.log(`[WHATSAPP INSPECCIONES] (${origen}) candidatos: ${r.candidatos} | encolados: ${r.encolados.length} | omitidos: ${r.omitidos.length}`);
+    }
+  } catch (e) {
+    console.error(`[WHATSAPP INSPECCIONES] (${origen}) Error inesperado al encolar:`, e.message);
+  }
+}
+
+async function tickEnviarWhatsapp(origen) {
+  try {
+    const r = await enviarPendientesWhatsapp({ sbFetch });
+    if (!r.ok && r.motivo === 'tick_en_curso') return;
+    if (r.enviados?.length) {
+      const errores = r.fallidos.slice(0, 3).map(f => `${f.manifiesto}: ${f.error}`).join(' | ');
+      console.log(`[WHATSAPP INSPECCIONES] (${origen}) enviados: ${r.enviados.length} | confirmados: ${r.confirmados.length} | fallidos: ${r.fallidos.length}${errores ? ` | detalle: ${errores}` : ''}`);
+    }
+    if (r.fallosReportados?.length) {
+      console.log(`[WHATSAPP INSPECCIONES] (${origen}) fallos definitivos reportados a Portal V2: ${r.fallosReportados.length}`);
+    }
+  } catch (e) {
+    console.error(`[WHATSAPP INSPECCIONES] (${origen}) Error inesperado al enviar:`, e.message);
+  }
+}
+
+async function tickProcesarRenovacionesWhatsapp(origen) {
+  try {
+    const r = await procesarRenovaciones({ sbFetch });
+    if (!r.ok && r.motivo === 'tick_en_curso') return;
+    if (r.renovados?.length || r.errores?.length) {
+      console.log(`[WHATSAPP INSPECCIONES] (${origen}) renovación — candidatos: ${r.candidatos} | renovados: ${r.renovados.length} | errores: ${r.errores.length}`);
+    }
+  } catch (e) {
+    console.error(`[WHATSAPP INSPECCIONES] (${origen}) Error inesperado al procesar renovaciones:`, e.message);
+  }
+}
+
+async function tickReconciliarWhatsapp(origen) {
+  try {
+    const r = await reconciliarWhatsapp({ sbFetch });
+    if (!r.ok && r.motivo === 'tick_en_curso') return;
+    if (r.reabiertas?.length) {
+      console.log(`[WHATSAPP INSPECCIONES] (${origen}) reconciliación — reabiertas: ${r.reabiertas.length}`);
+    }
+  } catch (e) {
+    console.error(`[WHATSAPP INSPECCIONES] (${origen}) Error inesperado al reconciliar:`, e.message);
+  }
+}
+
 // ─── INICIO ─────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
@@ -6791,6 +6879,7 @@ app.listen(PORT, async () => {
   let portalV2Host = 'no configurada';
   try { portalV2Host = portalV2Url ? new URL(portalV2Url).host : 'no configurada'; } catch (_) { portalV2Host = 'URL inválida'; }
   console.log(`[SYNC MANIFIESTOS] Runtime | URL configurada: ${Boolean(portalV2Url)} | destino: ${portalV2Host} | DASH_SERVICE_KEY: ${Boolean((process.env.DASH_SERVICE_KEY || '').trim())}`);
+  console.log(`[WHATSAPP INSPECCIONES] Runtime | proveedor configurado: ${whatsappEstaConfigurado()} — ver services/whatsapp/whatsappProvider.js (WHATSAPP_API_TOKEN/WHATSAPP_PHONE_NUMBER_ID/WHATSAPP_TEMPLATE_INSPECCION)`);
   console.log(`🚀 INLOP Torre de Control — Servidor iniciado en puerto ${PORT}`);
   console.log(`📊 Sync: viajes cada 60s | solicitudes cada 65s | planeados cada 5min | reportes automáticos cada 60s`);
 
@@ -6828,4 +6917,10 @@ app.listen(PORT, async () => {
   setInterval(() => tickEncolarManifiestos('scheduler'),     60 * 1000);
   setInterval(() => tickEnviarManifiestos('scheduler'),      30 * 1000);
   setInterval(() => tickReconciliarManifiestos('scheduler'), 15 * 60 * 1000);
+
+  await tickEncolarEnviosWhatsapp('inicio-servidor');
+  setInterval(() => tickEncolarEnviosWhatsapp('scheduler'),         60 * 1000);
+  setInterval(() => tickEnviarWhatsapp('scheduler'),                30 * 1000);
+  setInterval(() => tickProcesarRenovacionesWhatsapp('scheduler'),  30 * 60 * 1000);
+  setInterval(() => tickReconciliarWhatsapp('scheduler'),           15 * 60 * 1000);
 });
