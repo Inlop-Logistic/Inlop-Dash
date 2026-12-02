@@ -1696,7 +1696,24 @@ app.get('/api/cumplidos', requireErpAuth, requirePermiso('cumplidos:listar', { s
       const total = await sbFetchCount(`${base}&limit=1`);
       const rows = await sbFetch(`${base}&limit=${pageSize}&offset=${(page-1)*pageSize}`);
       if (!rows) throw new Error('Error consultando viajes finalizados');
-      return res.json({data:rows.map(mapear),pagination:{page,pageSize,total,totalPages:Math.ceil(total/pageSize)}});
+      const contar = async (extra) => sbFetchCount(`${base}&${extra}&limit=1`);
+      const [pendientes, finalizados, cumplidos, liquidados, clientesRows] = await Promise.all([
+        contar('fecha_finalizacion=is.null'),
+        contar('fecha_finalizacion=not.is.null'),
+        contar('estado_documental=eq.aprobado'),
+        contar('estado_documental=eq.listo_facturacion'),
+        sbFetch('/cumplidos?select=cliente&order=cliente.asc&limit=1000'),
+      ]);
+      const clientes = [...new Set((clientesRows || []).map(x => (x.cliente || '').split(',')[0].trim()).filter(Boolean))].sort((a,b) => a.localeCompare(b,'es'));
+      const tabCounts = {};
+      await Promise.all(Object.entries({pendientes:'pendiente',enRevision:'en_revision',conObservaciones:'con_observaciones',validados:'aprobado',listosFacturacion:'listo_facturacion',rechazados:'rechazado'}).map(async ([key,value]) => {
+        tabCounts[key] = await sbFetchCount(`/cumplidos?select=id&estado_documental=eq.${value}`);
+      }));
+      return res.json({
+        data:rows.map(mapear), clientes, tabCounts,
+        kpis:{total,pendientes,finalizados,cumplidos,liquidados,facturados:0},
+        pagination:{page,pageSize,total,totalPages:Math.ceil(total/pageSize)}
+      });
     }
 
     const limitParam = req.query.limit ? Math.min(Math.max(1, parseInt(req.query.limit, 10) || 500), 500) : null;
