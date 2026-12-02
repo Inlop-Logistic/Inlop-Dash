@@ -1630,7 +1630,7 @@ app.get('/api/cumplidos', requireErpAuth, requirePermiso('cumplidos:listar', { s
     const modoPaginado = req.query.page !== undefined || req.query.pageSize !== undefined;
     const select = 'id,manifiesto,placa,conductor,conductor_tel,cliente,origen,destino,estado_controlt,pct,fecha_viaje,fecha_finalizacion,tipo_negocio,estado_cumplido,tiene_soporte,estado_documental,obs,link_soporte';
     const filtros = [];
-    const seguro = (v, max = 100) => String(v || '').trim().replace(/[(),.*%_]/g, ' ').replace(/\\s+/g, ' ').slice(0, max);
+    const seguro = (v, max = 100) => String(v || '').trim().replace(/[(),.*%_]/g, ' ').replace(/\s+/g, ' ').slice(0, max);
     const term = seguro(req.query.busqueda, 80);
     if (term) {
       const like = `*${encodeURIComponent(term)}*`;
@@ -1640,8 +1640,8 @@ app.get('/api/cumplidos', requireErpAuth, requirePermiso('cumplidos:listar', { s
     if (cliente) filtros.push(`cliente=ilike.*${encodeURIComponent(cliente)}*`);
     if (req.query.desde) filtros.push(`fecha_viaje=gte.${encodeURIComponent(req.query.desde + 'T00:00:00-05:00')}`);
     if (req.query.hasta) filtros.push(`fecha_viaje=lte.${encodeURIComponent(req.query.hasta + 'T23:59:59.999-05:00')}`);
-    if (req.query.lineaNegocio === 'Carga Líquida') filtros.push('tipo_negocio=eq.granel liquido');
-    if (req.query.lineaNegocio === 'Carga Seca') filtros.push('or=(tipo_negocio.neq.granel liquido,tipo_negocio.is.null)');
+    if (req.query.lineaNegocio === 'Carga Líquida') filtros.push('tipo_negocio=eq.granel%20liquido');
+    if (req.query.lineaNegocio === 'Carga Seca') filtros.push('or=(tipo_negocio.neq.granel%20liquido,tipo_negocio.is.null)');
     const estadosTab = { pendientes:'pendiente', enRevision:'en_revision', conObservaciones:'con_observaciones', validados:'aprobado', listosFacturacion:'listo_facturacion', rechazados:'rechazado' };
     const estado = estadosTab[req.query.tab];
     if (estado) filtros.push(`estado_documental=eq.${estado}`);
