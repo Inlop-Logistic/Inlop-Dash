@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import {
-  RefreshCw, ClipboardCheck, Clock, AlertCircle,
+  RefreshCw, ClipboardCheck, Clock, AlertCircle, FileDown,
   CheckCircle2, FileStack, Truck, Receipt, Banknote,
   ChevronFirst, ChevronLast, ChevronLeft, ChevronRight,
 } from "lucide-react";
@@ -11,6 +11,7 @@ import { useCumplidos } from "./hooks/useCumplidos";
 import { DetalleCumplido } from "./components/DetalleCumplido";
 import { COLUMNS } from "./components/CumplidosTableColumns";
 import { TABS } from "./constants";
+import { exportarCumplidos } from "./services/api";
 
 export function CumplidosPage() {
   const { navPayload } = useNavigationContext();
@@ -22,19 +23,19 @@ export function CumplidosPage() {
     lineaNegocioFiltro, setLineaNegocioFiltro,
     clienteFiltro, setClienteFiltro,
     fechaDesde, fechaHasta, setFechaRango,
-    filtradas, paginadas, kpis, clientes,
+    filtradas, paginadas, kpis, clientes, total,
     pagina, setPagina,
     tamPagina, setTamPagina,
     totalPaginas,
     hayFiltros, limpiarFiltros,
     setPanelId, panelCumplido,
-    cargar, getTabCount,
+    cargar, getTabCount, busqueda,
   } = useCumplidos();
 
   // Auto-abrir panel cuando se navega contextualmente desde otro módulo
   const autoOpenedRef = useRef(false);
   useEffect(() => {
-    if (!autoOpenedRef.current && navPayload?.tripNumber && filtradas.length > 0) {
+    if (!autoOpenedRef.current && navPayload?.tripNumber && total > 0) {
       autoOpenedRef.current = true;
       setPanelId(navPayload.tripNumber);
     }
@@ -44,8 +45,8 @@ export function CumplidosPage() {
     autoOpenedRef.current = false;
   }, [navPayload?.tripNumber]);
 
-  const start = filtradas.length === 0 ? 0 : (pagina - 1) * tamPagina + 1;
-  const end   = Math.min(pagina * tamPagina, filtradas.length);
+  const start = total === 0 ? 0 : (pagina - 1) * tamPagina + 1;
+  const end   = Math.min(pagina * tamPagina, total);
 
   const selects: SelectFilter[] = [
     {
@@ -79,15 +80,17 @@ export function CumplidosPage() {
         subtitle="Cierre documental de servicios finalizados"
         icon={<ClipboardCheck className="w-5 h-5" />}
         actions={
-          <Button
-            variant="outline"
-            size="sm"
-            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />}
-            loading={loading}
-            onClick={cargar}
-          >
-            Actualizar
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" icon={<FileDown className="w-3.5 h-3.5" />}
+              onClick={() => exportarCumplidos({ page: pagina, pageSize: tamPagina, busqueda, desde: fechaDesde, hasta: fechaHasta, cliente: clienteFiltro, lineaNegocio: lineaNegocioFiltro, tab: tabActivo })}>
+              Exportar Excel
+            </Button>
+            <Button variant="outline" size="sm"
+              icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />}
+              loading={loading} onClick={cargar}>
+              Actualizar
+            </Button>
+          </div>
         }
       />
 
@@ -149,7 +152,7 @@ export function CumplidosPage() {
         })}
         {busqueda && (
           <span className="text-[12px]" style={{ color: "var(--gray-400)" }}>
-            · {filtradas.length} resultado{filtradas.length !== 1 ? "s" : ""}
+            · {total} resultado{total !== 1 ? "s" : ""}
           </span>
         )}
       </div>
@@ -182,7 +185,7 @@ export function CumplidosPage() {
                 style={{ borderTop: "1px solid var(--gray-100)" }}
               >
                 <span className="text-[12px]" style={{ color: "var(--gray-500)" }}>
-                  Mostrando {start}–{end} de {filtradas.length} viaje{filtradas.length !== 1 ? "s" : ""}
+                  Mostrando {start}–{end} de {total} viaje{total !== 1 ? "s" : ""}
                 </span>
 
                 <div className="flex items-center gap-3">
