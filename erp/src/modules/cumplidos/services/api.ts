@@ -1,8 +1,38 @@
 import { req, getAuthHeaders } from "@/services/http";
 import type { CumplidoRecord, SoporteCumplido } from "../types";
 
-export function listarCumplidos(): Promise<CumplidoRecord[]> {
-  return req<CumplidoRecord[]>("/api/cumplidos");
+export interface FiltrosCumplidos {
+  page: number; pageSize: number; busqueda: string; desde: string; hasta: string;
+  cliente: string; lineaNegocio: string; tab: string;
+}
+export interface ResultadoCumplidos {
+  data: CumplidoRecord[];
+  pagination: { page: number; pageSize: number; total: number; totalPages: number };
+}
+function queryCumplidos(f: FiltrosCumplidos, extra = ""): string {
+  const params = new URLSearchParams();
+  Object.entries(f).forEach(([k, v]) => { if (v) params.set(k, String(v)); });
+  if (extra) params.set("export", extra);
+  return params.toString();
+}
+export function listarCumplidos(f: FiltrosCumplidos): Promise<ResultadoCumplidos> {
+  return req<ResultadoCumplidos>(`/api/cumplidos?${queryCumplidos(f)}`);
+}
+export async function exportarCumplidos(f: FiltrosCumplidos): Promise<void> {
+  const API_URL = import.meta.env.VITE_API_URL as string;
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(`${API_URL}/api/cumplidos?${queryCumplidos(f, "excel")}`, { headers: authHeaders });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({})) as { error?: string };
+    throw new Error(body.error ?? `HTTP ${res.status}`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `viajes_finalizados_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 export function listarSoportesCumplido(
