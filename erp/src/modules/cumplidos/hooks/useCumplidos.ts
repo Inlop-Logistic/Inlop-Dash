@@ -22,6 +22,7 @@ export function useCumplidos() {
   const [pagina, setPagina] = useState(1);
   const [tamPagina, setTamPagina] = useState(50);
   const [panelId, setPanelId] = useState<string | null>(null);
+  const [panelRemoto, setPanelRemoto] = useState<CumplidoRecord | null>(null);
 
   const filtros: FiltrosCumplidos = useMemo(() => ({
     page: pagina, pageSize: tamPagina, busqueda, desde: fechaDesde, hasta: fechaHasta,
@@ -59,7 +60,19 @@ export function useCumplidos() {
   const limpiarFiltros = useCallback(() => {
     limpiarBase(); setLineaNegocioFiltro(""); setClienteFiltro(""); setTabActivo("todos"); setPagina(1);
   }, [limpiarBase]);
-  const panelCumplido = useMemo(() => panelId ? data.find(c => c.trip_number === panelId) ?? null : null, [panelId, data]);
+  const panelEnPagina = useMemo(() => panelId ? data.find(c => c.trip_number === panelId) ?? null : null, [panelId, data]);
+  useEffect(() => {
+    if (!panelId || panelEnPagina) { setPanelRemoto(null); return; }
+    let cancelado = false;
+    void listarCumplidos({
+      page: 1, pageSize: 10, busqueda: panelId, desde: "", hasta: "",
+      cliente: "", lineaNegocio: "", tab: "todos",
+    }).then(result => {
+      if (!cancelado) setPanelRemoto(result.data.find(c => c.trip_number === panelId) ?? null);
+    }).catch(() => { if (!cancelado) setPanelRemoto(null); });
+    return () => { cancelado = true; };
+  }, [panelId, panelEnPagina]);
+  const panelCumplido = panelEnPagina ?? panelRemoto;
   const getTabCount = (tabId: string) => tabId === "todos" ? (tabCounts.todos ?? kpisServidor.total) : (tabCounts[tabId] ?? 0);
 
   return {
