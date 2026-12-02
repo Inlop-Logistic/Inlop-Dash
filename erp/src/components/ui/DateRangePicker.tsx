@@ -2,8 +2,6 @@ import { useState, useRef, useEffect, useLayoutEffect } from "react";
 import { CalendarDays, X } from "lucide-react";
 import { fechaHoyColombia, sumarDias } from "@/utils/date";
 
-const MAX_DAYS = 30;
-
 // Formatea un string YYYY-MM-DD para label de rango (DD mmm), usando siempre
 // Colombia timezone. Construye a mediodía UTC para evitar cualquier ambigüedad
 // de día en cualquier timezone del browser.
@@ -13,13 +11,6 @@ function fmtLabel(ymd: string): string {
     day:   "2-digit",
     month: "short",
   });
-}
-
-// Días de diferencia entre dos strings YYYY-MM-DD (UTC-safe).
-function diffDays(desde: string, hasta: string): number {
-  const [Y1, M1, D1] = desde.split("-").map(Number);
-  const [Y2, M2, D2] = hasta.split("-").map(Number);
-  return (Date.UTC(Y2, M2 - 1, D2) - Date.UTC(Y1, M1 - 1, D1)) / 86_400_000;
 }
 
 function labelRango(desde: string, hasta: string): string {
@@ -87,8 +78,6 @@ export function DateRangePicker({ desde, hasta, onChange }: DateRangePickerProps
       // YYYY-MM-DD strings son comparables lexicográficamente.
       if (draftHasta < val) {
         setDraftHasta(val);
-      } else if (diffDays(val, draftHasta) > MAX_DAYS) {
-        setDraftHasta(sumarDias(val, MAX_DAYS));
       }
     }
   }
@@ -98,8 +87,6 @@ export function DateRangePicker({ desde, hasta, onChange }: DateRangePickerProps
     if (draftDesde && val) {
       if (val < draftDesde) {
         setDraftDesde(val);
-      } else if (diffDays(draftDesde, val) > MAX_DAYS) {
-        setDraftDesde(sumarDias(val, -MAX_DAYS));
       }
     }
   }
@@ -125,9 +112,6 @@ export function DateRangePicker({ desde, hasta, onChange }: DateRangePickerProps
 
   const label     = labelRango(desde, hasta);
   const hayFiltro = desde !== "" || hasta !== "";
-
-  // Límite superior de "hasta" según MAX_DAYS a partir de "desde".
-  const maxHastaConstraint = draftDesde ? sumarDias(draftDesde, MAX_DAYS) : "";
 
   const popoverStyle: React.CSSProperties = {
     position:      "absolute",
@@ -197,7 +181,7 @@ export function DateRangePicker({ desde, hasta, onChange }: DateRangePickerProps
             className="text-[11px] font-semibold uppercase tracking-wider"
             style={{ color: "var(--gray-400)" }}
           >
-            Rango de fechas (máx. {MAX_DAYS} días)
+            Rango de fechas
           </div>
 
           <div className="flex flex-col gap-2">
@@ -225,7 +209,6 @@ export function DateRangePicker({ desde, hasta, onChange }: DateRangePickerProps
                 type="date"
                 value={draftHasta}
                 min={draftDesde || undefined}
-                max={maxHastaConstraint || undefined}
                 onChange={(e) => handleHasta(e.target.value)}
                 className="text-[13px] outline-none"
                 style={{
