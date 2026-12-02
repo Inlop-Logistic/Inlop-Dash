@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import type { CumplidoRecord } from "../types";
 import type { TabCumplidos } from "../constants";
-import { REFRESH_INTERVAL_MS, tabCount } from "../constants";
+import { REFRESH_INTERVAL_MS } from "../constants";
 import { listarCumplidos, type FiltrosCumplidos } from "../services/api";
 import { useFiltrosComunes } from "@/hooks/useFiltrosComunes";
 
@@ -17,8 +17,6 @@ export function useCumplidos() {
   const [pagina, setPagina] = useState(1);
   const [tamPagina, setTamPagina] = useState(50);
   const [panelId, setPanelId] = useState<string | null>(null);
-  const [clientes] = useState<string[]>([]);
-  const [tabCounts, setTabCounts] = useState<Record<string, number>>({});
 
   const filtros: FiltrosCumplidos = useMemo(() => ({
     page: pagina, pageSize: tamPagina, busqueda, desde: fechaDesde, hasta: fechaHasta,
@@ -31,7 +29,6 @@ export function useCumplidos() {
       const result = await listarCumplidos(filtros);
       setData(result.data);
       setTotal(result.pagination.total);
-      setTabCounts({ todos: result.pagination.total });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Error al cargar cumplidos");
     } finally { setLoading(false); }
@@ -47,8 +44,6 @@ export function useCumplidos() {
     return () => clearInterval(id);
   }, [cargar]);
 
-  const filtradas = data;
-  const paginadas = data;
   const totalPaginas = Math.max(1, Math.ceil(total / tamPagina));
   const kpis = useMemo(() => ({
     total, pendientes: data.filter(c => !c.fecha_cumplido).length,
@@ -63,43 +58,13 @@ export function useCumplidos() {
     limpiarBase(); setLineaNegocioFiltro(""); setClienteFiltro(""); setTabActivo("todos"); setPagina(1);
   }, [limpiarBase]);
   const panelCumplido = useMemo(() => panelId ? data.find(c => c.trip_number === panelId) ?? null : null, [panelId, data]);
-  const getTabCount = (tabId: string) => tabCounts[tabId] ?? (tabId === tabActivo ? total : tabCount(data, tabId));
-
-
-  // ── Limpiar todos los filtros ─────────────────────────────────────────────
-  const hayFiltros =
-    busqueda !== "" || fechaDesde !== "" || fechaHasta !== "" ||
-    lineaNegocioFiltro !== "" || clienteFiltro !== "" || tabActivo !== "todos";
-
-  const limpiarFiltros = useCallback(() => {
-    limpiarBase();
-    setLineaNegocioFiltro("");
-    setClienteFiltro("");
-    setTabActivo("todos");
-    setPagina(1);
-  }, [limpiarBase]);
-
-  // ── Panel ─────────────────────────────────────────────────────────────────
-  const panelCumplido = useMemo(
-    () => (panelId ? (data.find(c => c.trip_number === panelId) ?? null) : null),
-    [panelId, data],
-  );
-
-  const getTabCount = (tabId: string) => tabCount(data, tabId);
-
+  const getTabCount = (tabId: string) => tabId === tabActivo ? total : 0;
   return {
-    data, loading, error,
-    filtradas, paginadas, kpis, clientes,
-    busqueda, setBusqueda,
-    tabActivo, setTabActivo,
-    lineaNegocioFiltro, setLineaNegocioFiltro,
-    clienteFiltro, setClienteFiltro,
-    fechaDesde, fechaHasta, setFechaRango,
-    pagina, setPagina,
-    tamPagina, setTamPagina,
-    totalPaginas,
-    hayFiltros, limpiarFiltros,
-    panelId, setPanelId, panelCumplido,
+    data, loading, error, filtradas: data, paginadas: data, kpis, clientes: [],
+    total, busqueda, setBusqueda, tabActivo, setTabActivo,
+    lineaNegocioFiltro, setLineaNegocioFiltro, clienteFiltro, setClienteFiltro,
+    fechaDesde, fechaHasta, setFechaRango, pagina, setPagina, tamPagina, setTamPagina,
+    totalPaginas, hayFiltros, limpiarFiltros, panelId, setPanelId, panelCumplido,
     cargar, getTabCount,
   };
 }
