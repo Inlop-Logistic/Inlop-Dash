@@ -29,7 +29,7 @@ export function CumplidosPage() {
     totalPaginas,
     hayFiltros, limpiarFiltros,
     setPanelId, panelCumplido,
-    cargar, getTabCount, busqueda,
+    cargar, getTabCount,
   } = useCumplidos();
 
   // Auto-abrir panel cuando se navega contextualmente desde otro módulo
