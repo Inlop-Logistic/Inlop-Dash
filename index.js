@@ -22,6 +22,7 @@ import { obtenerCatalogo, invalidarCatalogo } from './services/rbac/catalogo.js'
 import { calcularPermisosEfectivos, invalidarUsuario, invalidarTodosLosUsuarios } from './services/rbac/resolver.js';
 import { requirePermiso } from './services/rbac/middleware.js';
 import { validarEstadoHumano } from './services/cumplidos/dominioEstados.js';
+import { createSupabaseCircuitBreaker } from './services/supabaseCircuitBreaker.js';
 
 // ─── TIMEOUT EN LLAMADAS SALIENTES (Hotfix RC v1.0) ────────────────────
 // Ninguna llamada a ControlT ni a Supabase tenía timeout — una respuesta
@@ -82,7 +83,32 @@ const SB_STORAGE_URL = 'https://gtyydandwcgoaratmnqh.supabase.co/storage/v1';
 // persistenceLayer.js ya antepone /rest/v1/cumplidos a cada ruta — se retira
 // aquí para no duplicarlo.
 const SB_ROOT_URL = SB_URL.replace(/\/rest\/v1$/, '');
-const controltSbFetch = makeSbFetchAdapter(SB_ROOT_URL, SB_KEY);
+const controltSbFetchRaw = makeSbFetchAdapter(
+  SB_ROOT_URL,
+  SB_KEY,
+  (url, opts) => fetchConTimeout(url, opts),
+);
+// tripService/persistenceLayer usa un contrato distinto; también debe pasar por
+// el mismo circuito para que no exista una ruta alternativa que siga escribiendo.
+const controltSbFetch = async (path, opts = {}) => {
+  if (supabaseCircuitPaused()) {
+    return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
+  }
+  const permit = supabaseCircuit.tryAcquireNormal();
+  if (!permit) {
+    return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
+  }
+  try {
+    const result = await controltSbFetchRaw(path, opts);
+    if (result.status === 402) supabaseCircuit.recordPaymentRequired(permit);
+    else if (result.error) supabaseCircuit.recordRequestError(permit);
+    else supabaseCircuit.recordHealthyResponse(permit);
+    return result;
+  } catch (error) {
+    supabaseCircuit.recordRequestError(permit);
+    throw error;
+  }
+};
 
 // Helper para Supabase Storage (bucket cumplidos).
 // body puede ser un Buffer (upload binario) u objeto JSON (list/sign/delete).
@@ -92,6 +118,9 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
     'Authorization': `Bearer ${SB_KEY}`,
     ...extraHeaders,
   };
+  if (supabaseCircuitPaused()) return null;
+  const permit = supabaseCircuit.tryAcquireNormal();
+  if (!permit) return null;
   const opts = { method, headers };
   if (body !== null) {
     if (Buffer.isBuffer(body)) {
@@ -101,12 +130,21 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
       opts.body = JSON.stringify(body);
     }
   }
-  const r = await fetchConTimeout(`${SB_STORAGE_URL}${path}`, opts, 30_000);
+  let r;
+  try {
+    r = await fetchConTimeout(`${SB_STORAGE_URL}${path}`, opts, 30_000);
+  } catch (error) {
+    supabaseCircuit.recordRequestError(permit);
+    throw error;
+  }
   if (!r.ok) {
     const txt = await r.text();
+    if (r.status === 402) supabaseCircuit.recordPaymentRequired(permit);
+    else supabaseCircuit.recordRequestError(permit);
     console.error(`SB Storage ${method} ${path} → ${r.status}: ${txt}`);
     return null;
   }
+  supabaseCircuit.recordHealthyResponse(permit);
   if (method === 'DELETE') return null;
   const text = await r.text();
   return text ? JSON.parse(text) : null;
@@ -188,23 +226,94 @@ const SB_HEADERS = {
   "Prefer": "resolution=merge-duplicates,return=representation"
 };
 
+// Un único circuito por proceso protege todos los schedulers y rutas que usan sbFetch.
+// 402 activa cooldown exponencial: 15m, 30m, 60m (máximo). Solo una llamada
+// half-open puede probar recuperación; no se reintenta en bucle desde cada cron.
+const supabaseCircuit = createSupabaseCircuitBreaker({
+  cooldownMs: 15 * 60 * 1000,
+  maxCooldownMs: 60 * 60 * 1000,
+  onOpen: ({ reason, delayMs, consecutiveFailures }) => {
+    console.error(`[SUPABASE CIRCUIT] OPEN | ${reason} | cooldown=${Math.round(delayMs / 60000)}m | failures=${consecutiveFailures}`);
+  },
+});
+
+function supabaseCircuitPaused() {
+  return supabaseCircuit.isUnavailable();
+}
+
 async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
-  // extraHeaders: override puntual por llamada (ej. Prefer: return=minimal en
-  // un PATCH cuyo caller no usa la fila devuelta) — NUNCA cambia SB_HEADERS
-  // global ni afecta llamadas que no pasen este 4º argumento (Sprint EGRESS-1).
+  // Ninguna operación normal puede convertirse accidentalmente en la prueba
+  // de recuperación: solo probeSupabaseRecovery() tiene permiso half-open.
+  if (supabaseCircuitPaused()) return null;
+  const permit = supabaseCircuit.tryAcquireNormal();
+  if (!permit) return null;
+
   const headers = extraHeaders ? { ...SB_HEADERS, ...extraHeaders } : SB_HEADERS;
   const opts = { method, headers };
   if (body) opts.body = JSON.stringify(body);
-  const r = await fetchConTimeout(`${SB_URL}${path}`, opts);
+
+  let r;
+  try {
+    r = await fetchConTimeout(`${SB_URL}${path}`, opts);
+  } catch (error) {
+    supabaseCircuit.recordRequestError(permit);
+    throw error;
+  }
+
   if (!r.ok) {
     const txt = await r.text();
+    if (r.status === 402) supabaseCircuit.recordPaymentRequired(permit);
+    else supabaseCircuit.recordRequestError(permit);
     console.error(`Supabase ${method} ${path} → ${r.status}: ${txt}`);
     return null;
   }
+
+  // Solo una prueba half-open exitosa puede cerrar un circuito abierto.
+  supabaseCircuit.recordHealthyResponse(permit);
   if (method === "DELETE") return null;
   const text = await r.text();
   return text ? JSON.parse(text) : null;
 }
+
+// Único camino half-open: una lectura GET inocua, nunca una escritura de un
+// scheduler. El circuito permanece cerrado a todos los demás procesos hasta
+// que esta prueba responda correctamente.
+async function probeSupabaseRecovery() {
+  const status = supabaseCircuit.getStatus();
+  if (status.state !== 'open' || status.remainingMs > 0) return;
+
+  const permit = supabaseCircuit.tryAcquireProbe();
+  if (!permit?.probe) return;
+
+  try {
+    const response = await fetchConTimeout(
+      `${SB_URL}/empresas_cliente?select=id&limit=1`,
+      { method: 'GET', headers: SB_HEADERS },
+    );
+    if (response.status === 402) {
+      await response.text();
+      supabaseCircuit.recordPaymentRequired(permit);
+      return;
+    }
+    if (!response.ok) {
+      await response.text();
+      supabaseCircuit.recordRequestError(permit);
+      return;
+    }
+    await response.text();
+    supabaseCircuit.recordHealthyResponse(permit);
+    console.info('[SUPABASE CIRCUIT] CLOSED | recuperación confirmada por GET de prueba');
+  } catch (error) {
+    supabaseCircuit.recordRequestError(permit);
+    console.error('[SUPABASE CIRCUIT] probe fallida:', error.message);
+  }
+}
+
+setInterval(() => {
+  probeSupabaseRecovery().catch(error =>
+    console.error('[SUPABASE CIRCUIT] error inesperado en probe:', error.message)
+  );
+}, 60_000);
 
 // ⚠️ DEPRECATED (Sprint 5.0 — Notification Orchestrator, ver merge 2026-07-19):
 // enviarPush() ya no tiene ningún call site. syncSolicitudes despacha push
@@ -924,6 +1033,7 @@ function generarNombreSoporte({ fecha, trip, placa, descripcion, ext }) {
 }
 
 async function syncPendientes() {
+    if (supabaseCircuitPaused()) return;
   try {
     const ahora   = new Date();
     const en7dias = new Date(ahora.getTime() + 7 * 24 * 60 * 60 * 1000);
@@ -955,26 +1065,41 @@ async function syncPendientes() {
 async function refreshCustomerLookup() {
   try {
     // Excluir inactivos y fusionados — ambos no participan en resolución de nombres
-    const empresas = await sbFetch('/empresas_cliente?estado=not.in.(inactivo,fusionado)&select=id,razon_social,nombre_controlt') || [];
-    customerLookupMap  = buildLookupMap(empresas);
-    customerLookupById = new Map(empresas.filter(e => e.id).map(e => [e.id, e.razon_social]));
+    const empresas = await sbFetch('/empresas_cliente?estado=not.in.(inactivo,fusionado)&select=id,razon_social,nombre_controlt');
+    // Nunca reemplazar una caché válida con [] cuando la consulta falló.
+    if (!Array.isArray(empresas)) {
+      console.warn('[CUSTOMER LOOKUP] Consulta fallida; se conserva la caché anterior.');
+      return;
+    }
+
+    const rules = await sbFetch('/cliente_alias?activo=eq.true&select=nombre_normalizado,empresa_cliente_id');
+    // La tabla Identity Rules es parte del contrato del resolver. Si falta o
+    // Supabase está degradado, no publicar un mapa parcial ni disparar más sync.
+    if (!Array.isArray(rules)) {
+      console.warn('[CUSTOMER LOOKUP] No se pudieron cargar cliente_alias; se conserva la caché anterior.');
+      return;
+    }
+
+    const nextLookupMap = buildLookupMap(empresas);
+    const nextLookupById = new Map(empresas.filter(e => e.id).map(e => [e.id, e.razon_social]));
 
     // Enriquecer con Identity Rules: nombres externos registrados por merges anteriores.
     // Cada regla añade una entrada adicional al mapa si aún no existe, permitiendo que
     // "FRONTERA ENERGY COLOMBIA CORP SUCURSAL COLOMBIA" resuelva al cliente oficial
     // sin crear un duplicado.
-    const rules = await sbFetch('/cliente_alias?activo=eq.true&select=nombre_normalizado,empresa_cliente_id') || [];
     let rulesAdded = 0;
     for (const r of rules) {
-      if (!customerLookupMap.has(r.nombre_normalizado)) {
-        const razon_social = customerLookupById.get(r.empresa_cliente_id) ?? null;
+      if (!nextLookupMap.has(r.nombre_normalizado)) {
+        const razon_social = nextLookupById.get(r.empresa_cliente_id) ?? null;
         if (razon_social) {
-          customerLookupMap.set(r.nombre_normalizado, { id: r.empresa_cliente_id, razon_social });
+          nextLookupMap.set(r.nombre_normalizado, { id: r.empresa_cliente_id, razon_social });
           rulesAdded++;
         }
       }
     }
 
+    customerLookupMap = nextLookupMap;
+    customerLookupById = nextLookupById;
     console.log(`🏢 Customer lookup: ${customerLookupMap.size} entradas (${rulesAdded} identity rules)`);
   } catch (e) {
     console.error('❌ refreshCustomerLookup:', e.message);
@@ -985,6 +1110,7 @@ async function refreshCustomerLookup() {
 // Espejo operacional puro del TMS. No resuelve ni crea clientes.
 // El módulo Clientes es responsable de la resolución comercial de forma independiente.
 async function syncPlaneados(motivo = 'scheduler') {
+    if (supabaseCircuitPaused()) return;
   if (syncPlaneadosRunning) {
     console.warn(`⚠️  [SYNC] syncPlaneados bloqueada por mutex | hora: ${horaAhora()} | último SYNC completado: #${lastSyncFinished}`);
     return;
@@ -1285,6 +1411,7 @@ async function syncPlaneados(motivo = 'scheduler') {
 }
 
 async function syncViajes() {
+    if (supabaseCircuitPaused()) return;
   // Mutex: evitar ejecuciones concurrentes si un ciclo tarda más de 60 s.
   if (syncViajesRunning) {
     console.warn('⚠️  syncViajes: ciclo anterior aún activo — omitiendo.');
@@ -1451,6 +1578,7 @@ async function syncViajes() {
 }
 
 async function syncAlarmas() {
+    if (supabaseCircuitPaused()) return;
   try {
     const data = await safeFetch("/Alarm?size=500&page=1", null);
     if (!data) return;
@@ -2297,6 +2425,7 @@ function extraerTelefono(driver_phone, full_driver) {
 }
 
 async function syncCumplidos() {
+    if (supabaseCircuitPaused()) return;
   // Mutex: evitar ejecuciones concurrentes si un ciclo tarda más de 60 s.
   if (syncCumplidosRunning) {
     console.warn('⚠️  syncCumplidos: ciclo anterior aún activo — omitiendo.');
@@ -2342,7 +2471,15 @@ async function syncCumplidos() {
         const page = await sbFetch(
           `/cumplidos?select=${SELECT_CUMPLIDOS}&${filtroQs}&limit=${SB_PAGE}&offset=${sbOffset}`
         );
-        if (!page || page.length === 0) break;
+        if (page === null) {
+          // null significa fallo HTTP/red (incluido 402), no una página vacía.
+          // Abortamos el ciclo antes de clasificar viajes como nuevos.
+          throw new Error(`Supabase no pudo leer cumplidos (${supabaseCircuit.getStatus().state}). Sync abortado sin escrituras.`);
+        }
+        if (!Array.isArray(page)) {
+          throw new Error('Respuesta inválida de Supabase al consultar cumplidos. Sync abortado.');
+        }
+        if (page.length === 0) break;
         filas.push(...page);
         if (page.length < SB_PAGE) break;
         sbOffset += SB_PAGE;
@@ -2370,6 +2507,9 @@ async function syncCumplidos() {
         { rawName: cliente, existingEmpresaId: existe?.empresa_cliente_id ?? null },
         { lookupMap: customerLookupMap, empresaById: customerLookupById, sbFetch, generarCodigo: generarCodigoCliente, actor: 'sistema:tms' }
       );
+      if (supabaseCircuitPaused()) {
+        throw new Error('Supabase entró en circuit breaker durante resolución de cliente. Se aborta el ciclo sin más escrituras.');
+      }
       if (resolved.created)     clientesCreados++;
       if (resolved.placeholder) placeholdersOmitidos++;
       if (resolved.empresa_cliente_id) {
@@ -2517,6 +2657,7 @@ async function syncCumplidos() {
 
 // ─── SYNC SOLICITUDES — portal cliente, corre cada 65s ──
 async function syncSolicitudes() {
+    if (supabaseCircuitPaused()) return;
   try {
     if (!cache.viajes.data.length) {
       console.log('📋 syncSolicitudes: cache.viajes vacío, omitiendo ciclo.');
@@ -6573,6 +6714,7 @@ app.use((err, req, res, next) => {
 // del proceso (sbFetch, caché de viajes, helpers) y se registra el log,
 // mismo patrón que el bloque de syncPlaneados de abajo.
 async function tickSchedulerReportes(origen) {
+    if (supabaseCircuitPaused()) return;
   try {
     const resultado = await ejecutarTickScheduler({
       sbFetch,

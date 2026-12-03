@@ -1,0 +1,50 @@
+name: Staging ERP Validation
+
+on:
+  pull_request:
+    branches:
+      - Staging-erp
+  push:
+    branches:
+      - fix/supabase-402-circuit-breaker
+
+jobs:
+  circuit-breaker-tests:
+    name: Supabase circuit breaker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test services/supabaseCircuitBreaker.test.js
+
+  backend-regression-suite:
+    name: Backend regression suite (baseline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run complete backend suite
+        run: npm test
+        continue-on-error: true
+
+  erp-build:
+    name: ERP TypeScript and production build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: erp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: erp/package-lock.json
+      - run: npm ci
+      - run: npm run build

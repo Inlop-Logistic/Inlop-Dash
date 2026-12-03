@@ -182,10 +182,18 @@ async function resolveOrCreateCustomer(rawName, ctx) {
     let existentes = await ctx.sbFetch(
       `/empresas_cliente?nombre_controlt=eq.${filtroNombre}&select=id,razon_social,nombre_controlt&limit=1`
     );
-    if (!existentes || !existentes[0]) {
+    // null es fallo de infraestructura (incluido circuit breaker), nunca "sin filas".
+    // No continuar con otro SELECT ni intentar crear un cliente en ese estado.
+    if (existentes === null) return { ...base, created: false, placeholder: false };
+    if (!Array.isArray(existentes)) return { ...base, created: false, placeholder: false };
+
+    if (!existentes[0]) {
       existentes = await ctx.sbFetch(
         `/empresas_cliente?razon_social=eq.${filtroNombre}&select=id,razon_social,nombre_controlt&limit=1`
       );
+      if (existentes === null || !Array.isArray(existentes)) {
+        return { ...base, created: false, placeholder: false };
+      }
     }
     if (existentes && existentes[0]) {
       const found = existentes[0];
@@ -205,8 +213,11 @@ async function resolveOrCreateCustomer(rawName, ctx) {
     // al cliente oficial "FRONTERA ENERGY COLOMBIA" sin crear un duplicado.
     const ruleRows = await ctx.sbFetch(
       `/cliente_alias?nombre_normalizado=eq.${encodeURIComponent(normalized)}&activo=eq.true&select=empresa_cliente_id&limit=1`
-    ).catch(() => null);
-    if (ruleRows && ruleRows[0]) {
+    );
+    if (ruleRows === null || !Array.isArray(ruleRows)) {
+      return { ...base, created: false, placeholder: false };
+    }
+    if (ruleRows[0]) {
       const empId = ruleRows[0].empresa_cliente_id;
       const razon_social = ctx.empresaById?.get(empId) ?? null;
       if (razon_social) {
@@ -216,8 +227,11 @@ async function resolveOrCreateCustomer(rawName, ctx) {
       // empresaById no tiene la empresa (raro): buscamos directo en BD
       const empRows = await ctx.sbFetch(
         `/empresas_cliente?id=eq.${encodeURIComponent(empId)}&select=id,razon_social&limit=1`
-      ).catch(() => null);
-      if (empRows && empRows[0]) {
+      );
+      if (empRows === null || !Array.isArray(empRows)) {
+        return { ...base, created: false, placeholder: false };
+      }
+      if (empRows[0]) {
         ctx.lookupMap.set(normalized, { id: empRows[0].id, razon_social: empRows[0].razon_social });
         return { empresa_cliente_id: empRows[0].id, razon_social: empRows[0].razon_social, resolved: true, created: false, placeholder: false };
       }

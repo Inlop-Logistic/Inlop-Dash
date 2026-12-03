@@ -129,7 +129,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signIn = async (email: string, password: string) => {
     const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) throw new Error(error.message);
+    if (error) {
+      const authError = new Error(error.message) as Error & { status?: number; code?: string };
+      authError.status = error.status;
+      authError.code = error.code;
+      throw authError;
+    }
   };
 
   const signOut = async () => {
