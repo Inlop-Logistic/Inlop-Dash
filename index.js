@@ -83,7 +83,11 @@ const SB_STORAGE_URL = 'https://gtyydandwcgoaratmnqh.supabase.co/storage/v1';
 // persistenceLayer.js ya antepone /rest/v1/cumplidos a cada ruta — se retira
 // aquí para no duplicarlo.
 const SB_ROOT_URL = SB_URL.replace(/\/rest\/v1$/, '');
-const controltSbFetchRaw = makeSbFetchAdapter(SB_ROOT_URL, SB_KEY);
+const controltSbFetchRaw = makeSbFetchAdapter(
+  SB_ROOT_URL,
+  SB_KEY,
+  (url, opts) => fetchConTimeout(url, opts),
+);
 // tripService/persistenceLayer usa un contrato distinto; también debe pasar por
 // el mismo circuito para que no exista una ruta alternativa que siga escribiendo.
 const controltSbFetch = async (path, opts = {}) => {
