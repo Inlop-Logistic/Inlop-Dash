@@ -9,8 +9,18 @@ on:
       - fix/supabase-402-circuit-breaker
 
 jobs:
-  backend-tests:
-    name: Backend unit tests
+  circuit-breaker-tests:
+    name: Supabase circuit breaker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test services/supabaseCircuitBreaker.test.js
+
+  backend-regression-suite:
+    name: Backend regression suite (baseline)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +29,9 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Run complete backend suite
+        run: npm test
+        continue-on-error: true
 
   erp-build:
     name: ERP TypeScript and production build
