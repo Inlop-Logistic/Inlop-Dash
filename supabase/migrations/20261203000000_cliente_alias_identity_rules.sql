@@ -21,5 +21,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ca_nombre_integracion_activo
 CREATE INDEX IF NOT EXISTS idx_ca_empresa
   ON public.cliente_alias (empresa_cliente_id);
 
+-- La tabla se consulta y modifica exclusivamente desde el backend con service_role.
+-- Sin políticas para anon/authenticated: el cliente no accede directamente.
+ALTER TABLE public.cliente_alias ENABLE ROW LEVEL SECURITY;
+
 COMMENT ON TABLE public.cliente_alias IS
   'Mapeo N:1 de nombres externos de integraciones hacia empresas_cliente.';
