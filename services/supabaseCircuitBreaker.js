@@ -70,10 +70,10 @@ export function createSupabaseCircuitBreaker({
     },
 
     isUnavailable() {
-      // Incluye open (también tras vencer cooldown hasta la prueba) y half-open.
-      // Los schedulers no deben interpretar una respuesta null de la prueba como
-      // dataset vacío. La recuperación se hace con una solicitud real controlada.
-      return state !== 'closed';
+      // Durante el cooldown se pausan los schedulers. Al vencer, uno puede
+      // iniciar la prueba half-open; desde que la prueba comienza, los demás
+      // schedulers vuelven a quedar pausados hasta recibir una respuesta.
+      return (state === 'open' && now() < openedUntil) || state === 'half-open';
     },
 
     getStatus() {
