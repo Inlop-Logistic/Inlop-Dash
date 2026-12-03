@@ -31,15 +31,25 @@ export function createSupabaseCircuitBreaker({
     onOpen({ reason, delayMs: delay, openedUntil, consecutiveFailures });
   }
 
+  function tryAcquireProbe() {
+    if (state !== 'open' || now() < openedUntil) return null;
+    state = 'half-open';
+    probeInFlight = true;
+    return { generation, probe: true };
+  }
+
+  function tryAcquireNormal() {
+    if (state !== 'closed') return null;
+    return { generation, probe: false };
+  }
+
   return {
+    tryAcquireNormal,
+    tryAcquireProbe,
+    // Compatibilidad de tests y consumidores internos anteriores.
     tryAcquire() {
       if (state === 'closed') return { generation, probe: false };
-      if (state === 'open') {
-        if (now() < openedUntil) return null;
-        state = 'half-open';
-        probeInFlight = true;
-        return { generation, probe: true };
-      }
+      if (state === 'open') return tryAcquireProbe();
       // En half-open solo una llamada de prueba puede estar en vuelo.
       return null;
     },
