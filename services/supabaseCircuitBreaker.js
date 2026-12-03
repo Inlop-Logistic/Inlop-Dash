@@ -69,6 +69,13 @@ export function createSupabaseCircuitBreaker({
       return state === 'open' && now() < openedUntil;
     },
 
+    isUnavailable() {
+      // Incluye open (también tras vencer cooldown hasta la prueba) y half-open.
+      // Los schedulers no deben interpretar una respuesta null de la prueba como
+      // dataset vacío. La recuperación se hace con una solicitud real controlada.
+      return state !== 'closed';
+    },
+
     getStatus() {
       return {
         state,
