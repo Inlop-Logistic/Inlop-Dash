@@ -90,7 +90,7 @@ const controltSbFetch = async (path, opts = {}) => {
   if (supabaseCircuitPaused()) {
     return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
   }
-  const permit = supabaseCircuit.tryAcquire();
+  const permit = supabaseCircuit.tryAcquireNormal();
   if (!permit) {
     return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
   }
@@ -278,7 +278,7 @@ async function probeSupabaseRecovery() {
   const status = supabaseCircuit.getStatus();
   if (status.state !== 'open' || status.remainingMs > 0) return;
 
-  const permit = supabaseCircuit.tryAcquire();
+  const permit = supabaseCircuit.tryAcquireProbe();
   if (!permit?.probe) return;
 
   try {
