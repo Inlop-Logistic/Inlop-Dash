@@ -16,8 +16,10 @@ export function createSupabaseCircuitBreaker({
   let openedUntil = 0;
   let consecutiveFailures = 0;
   let probeInFlight = false;
+  let generation = 0;
 
   function open(reason) {
+    generation += 1;
     consecutiveFailures += 1;
     const delay = Math.min(
       cooldownMs * (2 ** (consecutiveFailures - 1)),
@@ -31,24 +33,25 @@ export function createSupabaseCircuitBreaker({
 
   return {
     tryAcquire() {
-      if (state === 'closed') return true;
+      if (state === 'closed') return { generation, probe: false };
       if (state === 'open') {
-        if (now() < openedUntil) return false;
+        if (now() < openedUntil) return null;
         state = 'half-open';
         probeInFlight = true;
-        return true;
+        return { generation, probe: true };
       }
       // En half-open solo una llamada de prueba puede estar en vuelo.
-      return false;
+      return null;
     },
 
     recordPaymentRequired() {
       open('http_402');
     },
 
-    recordHealthyResponse() {
-      // Una respuesta 2xx que ya estaba en vuelo antes del 402 no puede cerrar
-      // el circuito. Solo una prueba half-open posterior al cooldown lo cierra.
+    recordHealthyResponse(permit) {
+      // Solo la prueba half-open de la generación vigente puede cerrar el
+      // circuito. Respuestas 2xx antiguas o de llamadas normales no lo cierran.
+      if (!permit || permit.generation !== generation || !permit.probe) return;
       if (state !== 'half-open' || !probeInFlight) return;
       state = 'closed';
       openedUntil = 0;
@@ -56,8 +59,9 @@ export function createSupabaseCircuitBreaker({
       probeInFlight = false;
     },
 
-    recordRequestError() {
-      // Si la prueba half-open falla a nivel de red, vuelve a abrir el circuito.
+    recordRequestError(permit) {
+      // Solo un fallo de la prueba half-open vigente vuelve a abrir el circuito.
+      if (!permit || permit.generation !== generation || !permit.probe) return;
       if (state === 'half-open' && probeInFlight) open('probe_network_error');
     },
 
