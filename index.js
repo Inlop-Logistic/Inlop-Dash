@@ -251,7 +251,7 @@ async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
   if (!r.ok) {
     const txt = await r.text();
     if (r.status === 402) supabaseCircuit.recordPaymentRequired();
-    else if (r.status >= 500) supabaseCircuit.recordRequestError();
+    else supabaseCircuit.recordRequestError();
     console.error(`Supabase ${method} ${path} → ${r.status}: ${txt}`);
     return null;
   }
