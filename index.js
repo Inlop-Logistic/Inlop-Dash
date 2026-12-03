@@ -87,6 +87,9 @@ const controltSbFetchRaw = makeSbFetchAdapter(SB_ROOT_URL, SB_KEY);
 // tripService/persistenceLayer usa un contrato distinto; también debe pasar por
 // el mismo circuito para que no exista una ruta alternativa que siga escribiendo.
 const controltSbFetch = async (path, opts = {}) => {
+  if (supabaseCircuitPaused()) {
+    return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
+  }
   const permit = supabaseCircuit.tryAcquire();
   if (!permit) {
     return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
@@ -111,6 +114,7 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
     'Authorization': `Bearer ${SB_KEY}`,
     ...extraHeaders,
   };
+  if (supabaseCircuitPaused()) return null;
   const permit = supabaseCircuit.tryAcquire();
   if (!permit) return null;
   const opts = { method, headers };
@@ -230,12 +234,13 @@ const supabaseCircuit = createSupabaseCircuitBreaker({
 });
 
 function supabaseCircuitPaused() {
-  return supabaseCircuit.isOpen();
+  return supabaseCircuit.isUnavailable();
 }
 
 async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
-  // Si Supabase devolvió 402, no emitir más solicitudes desde ningún scheduler
-  // durante el cooldown. En half-open solo una petición de prueba es permitida.
+  // Ninguna operación normal puede convertirse accidentalmente en la prueba
+  // de recuperación: solo probeSupabaseRecovery() tiene permiso half-open.
+  if (supabaseCircuitPaused()) return null;
   const permit = supabaseCircuit.tryAcquire();
   if (!permit) return null;
 
@@ -265,6 +270,46 @@ async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
   const text = await r.text();
   return text ? JSON.parse(text) : null;
 }
+
+// Único camino half-open: una lectura GET inocua, nunca una escritura de un
+// scheduler. El circuito permanece cerrado a todos los demás procesos hasta
+// que esta prueba responda correctamente.
+async function probeSupabaseRecovery() {
+  const status = supabaseCircuit.getStatus();
+  if (status.state !== 'open' || status.remainingMs > 0) return;
+
+  const permit = supabaseCircuit.tryAcquire();
+  if (!permit?.probe) return;
+
+  try {
+    const response = await fetchConTimeout(
+      `${SB_URL}/empresas_cliente?select=id&limit=1`,
+      { method: 'GET', headers: SB_HEADERS },
+    );
+    if (response.status === 402) {
+      await response.text();
+      supabaseCircuit.recordPaymentRequired(permit);
+      return;
+    }
+    if (!response.ok) {
+      await response.text();
+      supabaseCircuit.recordRequestError(permit);
+      return;
+    }
+    await response.text();
+    supabaseCircuit.recordHealthyResponse(permit);
+    console.info('[SUPABASE CIRCUIT] CLOSED | recuperación confirmada por GET de prueba');
+  } catch (error) {
+    supabaseCircuit.recordRequestError(permit);
+    console.error('[SUPABASE CIRCUIT] probe fallida:', error.message);
+  }
+}
+
+setInterval(() => {
+  probeSupabaseRecovery().catch(error =>
+    console.error('[SUPABASE CIRCUIT] error inesperado en probe:', error.message)
+  );
+}, 60_000);
 
 // ⚠️ DEPRECATED (Sprint 5.0 — Notification Orchestrator, ver merge 2026-07-19):
 // enviarPush() ya no tiene ningún call site. syncSolicitudes despacha push
