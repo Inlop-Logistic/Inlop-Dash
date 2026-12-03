@@ -126,3 +126,28 @@ test('un permiso half-open obsoleto no puede cerrar una generación posterior', 
   breaker.recordHealthyResponse(currentProbe);
   assert.equal(breaker.getStatus().state, 'closed');
 });
+
+test('una llamada normal sigue bloqueada al vencer el cooldown; solo la prueba puede recuperar', () => {
+  let now = 0;
+  const breaker = createSupabaseCircuitBreaker({ cooldownMs: 100, now: () => now });
+  breaker.recordPaymentRequired();
+  now = 101;
+
+  assert.equal(breaker.tryAcquireNormal(), null);
+  const probe = breaker.tryAcquireProbe();
+  assert.equal(probe?.probe, true);
+  assert.equal(breaker.tryAcquireNormal(), null);
+
+  breaker.recordHealthyResponse(probe);
+  assert.ok(breaker.tryAcquireNormal());
+});
+
+test('no se permite una prueba antes de vencer el cooldown ni si ya está half-open', () => {
+  let now = 0;
+  const breaker = createSupabaseCircuitBreaker({ cooldownMs: 100, now: () => now });
+  breaker.recordPaymentRequired();
+  assert.equal(breaker.tryAcquireProbe(), null);
+  now = 101;
+  assert.ok(breaker.tryAcquireProbe());
+  assert.equal(breaker.tryAcquireProbe(), null);
+});
