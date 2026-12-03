@@ -85,8 +85,9 @@ export function LoginPage() {
     setLoading(true);
     try {
       await signIn(email, password);
-    } catch {
-      setError("credentials");
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      setError(status === 402 ? "service_unavailable" : "credentials");
     } finally {
       setLoading(false);
     }
@@ -353,10 +354,14 @@ export function LoginPage() {
                   <span style={{ color: "var(--danger)", fontSize: 14, lineHeight: 1.5, flexShrink: 0 }}>⚠</span>
                   <div>
                     <p className="font-semibold" style={{ fontSize: "var(--text-base)", color: "var(--danger)" }}>
-                      Correo o contraseña incorrectos.
+                      {error === "service_unavailable"
+                        ? "Servicio de autenticación temporalmente no disponible."
+                        : "Correo o contraseña incorrectos."}
                     </p>
                     <p style={{ fontSize: "var(--text-base)", color: "var(--danger)", opacity: 0.8 }}>
-                      Verifica tus datos e intenta de nuevo.
+                      {error === "service_unavailable"
+                        ? "El servicio de datos alcanzó un límite de uso. Intenta más tarde o contacta al administrador."
+                        : "Verifica tus datos e intenta de nuevo."}
                     </p>
                   </div>
                 </div>
