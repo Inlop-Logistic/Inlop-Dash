@@ -212,7 +212,7 @@ async function resolveOrCreateCustomer(rawName, ctx) {
     // Permite que "FRONTERA ENERGY COLOMBIA CORP SUCURSAL COLOMBIA" resuelva
     // al cliente oficial "FRONTERA ENERGY COLOMBIA" sin crear un duplicado.
     const ruleRows = await ctx.sbFetch(
-      `/cliente_alias?nombre_normalizado=eq.${encodeURIComponent(normalized)}&activo=eq.true&select=empresa_cliente_id&limit=1`
+      `/cliente_nombres_externos?nombre_normalizado=eq.${encodeURIComponent(normalized)}&select=empresa_cliente_id&limit=1`
     );
     if (ruleRows === null || !Array.isArray(ruleRows)) {
       return { ...base, created: false, placeholder: false };
