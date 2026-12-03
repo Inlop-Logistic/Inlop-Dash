@@ -83,3 +83,18 @@ test('un error de red durante la prueba vuelve a abrir el circuito', () => {
   assert.equal(breaker.getStatus().state, 'open');
   assert.equal(breaker.tryAcquire(), false);
 });
+
+test('una respuesta 2xx antigua no cierra el circuito después de un 402', () => {
+  let now = 0;
+  const breaker = createSupabaseCircuitBreaker({ cooldownMs: 100, now: () => now });
+
+  // Una solicitud comienza con el circuito cerrado; otra devuelve 402 primero.
+  assert.equal(breaker.tryAcquire(), true);
+  breaker.recordPaymentRequired();
+
+  // La respuesta 2xx de la solicitud antigua llega después del 402.
+  breaker.recordHealthyResponse();
+
+  assert.equal(breaker.getStatus().state, 'open');
+  assert.equal(breaker.tryAcquire(), false);
+});
