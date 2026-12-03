@@ -47,6 +47,9 @@ export function createSupabaseCircuitBreaker({
     },
 
     recordHealthyResponse() {
+      // Una respuesta 2xx que ya estaba en vuelo antes del 402 no puede cerrar
+      // el circuito. Solo una prueba half-open posterior al cooldown lo cierra.
+      if (state !== 'half-open' || !probeInFlight) return;
       state = 'closed';
       openedUntil = 0;
       consecutiveFailures = 0;
