@@ -115,7 +115,7 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
     ...extraHeaders,
   };
   if (supabaseCircuitPaused()) return null;
-  const permit = supabaseCircuit.tryAcquire();
+  const permit = supabaseCircuit.tryAcquireNormal();
   if (!permit) return null;
   const opts = { method, headers };
   if (body !== null) {
@@ -241,7 +241,7 @@ async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
   // Ninguna operación normal puede convertirse accidentalmente en la prueba
   // de recuperación: solo probeSupabaseRecovery() tiene permiso half-open.
   if (supabaseCircuitPaused()) return null;
-  const permit = supabaseCircuit.tryAcquire();
+  const permit = supabaseCircuit.tryAcquireNormal();
   if (!permit) return null;
 
   const headers = extraHeaders ? { ...SB_HEADERS, ...extraHeaders } : SB_HEADERS;
