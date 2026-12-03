@@ -87,17 +87,18 @@ const controltSbFetchRaw = makeSbFetchAdapter(SB_ROOT_URL, SB_KEY);
 // tripService/persistenceLayer usa un contrato distinto; también debe pasar por
 // el mismo circuito para que no exista una ruta alternativa que siga escribiendo.
 const controltSbFetch = async (path, opts = {}) => {
-  if (!supabaseCircuit.tryAcquire()) {
+  const permit = supabaseCircuit.tryAcquire();
+  if (!permit) {
     return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
   }
   try {
     const result = await controltSbFetchRaw(path, opts);
-    if (result.status === 402) supabaseCircuit.recordPaymentRequired();
-    else if (result.error) supabaseCircuit.recordRequestError();
-    else supabaseCircuit.recordHealthyResponse();
+    if (result.status === 402) supabaseCircuit.recordPaymentRequired(permit);
+    else if (result.error) supabaseCircuit.recordRequestError(permit);
+    else supabaseCircuit.recordHealthyResponse(permit);
     return result;
   } catch (error) {
-    supabaseCircuit.recordRequestError();
+    supabaseCircuit.recordRequestError(permit);
     throw error;
   }
 };
@@ -110,7 +111,8 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
     'Authorization': `Bearer ${SB_KEY}`,
     ...extraHeaders,
   };
-  if (!supabaseCircuit.tryAcquire()) return null;
+  const permit = supabaseCircuit.tryAcquire();
+  if (!permit) return null;
   const opts = { method, headers };
   if (body !== null) {
     if (Buffer.isBuffer(body)) {
@@ -124,17 +126,17 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
   try {
     r = await fetchConTimeout(`${SB_STORAGE_URL}${path}`, opts, 30_000);
   } catch (error) {
-    supabaseCircuit.recordRequestError();
+    supabaseCircuit.recordRequestError(permit);
     throw error;
   }
   if (!r.ok) {
     const txt = await r.text();
-    if (r.status === 402) supabaseCircuit.recordPaymentRequired();
-    else supabaseCircuit.recordRequestError();
+    if (r.status === 402) supabaseCircuit.recordPaymentRequired(permit);
+    else supabaseCircuit.recordRequestError(permit);
     console.error(`SB Storage ${method} ${path} → ${r.status}: ${txt}`);
     return null;
   }
-  supabaseCircuit.recordHealthyResponse();
+  supabaseCircuit.recordHealthyResponse(permit);
   if (method === 'DELETE') return null;
   const text = await r.text();
   return text ? JSON.parse(text) : null;
@@ -234,7 +236,8 @@ function supabaseCircuitPaused() {
 async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
   // Si Supabase devolvió 402, no emitir más solicitudes desde ningún scheduler
   // durante el cooldown. En half-open solo una petición de prueba es permitida.
-  if (!supabaseCircuit.tryAcquire()) return null;
+  const permit = supabaseCircuit.tryAcquire();
+  if (!permit) return null;
 
   const headers = extraHeaders ? { ...SB_HEADERS, ...extraHeaders } : SB_HEADERS;
   const opts = { method, headers };
@@ -244,20 +247,20 @@ async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
   try {
     r = await fetchConTimeout(`${SB_URL}${path}`, opts);
   } catch (error) {
-    supabaseCircuit.recordRequestError();
+    supabaseCircuit.recordRequestError(permit);
     throw error;
   }
 
   if (!r.ok) {
     const txt = await r.text();
-    if (r.status === 402) supabaseCircuit.recordPaymentRequired();
-    else supabaseCircuit.recordRequestError();
+    if (r.status === 402) supabaseCircuit.recordPaymentRequired(permit);
+    else supabaseCircuit.recordRequestError(permit);
     console.error(`Supabase ${method} ${path} → ${r.status}: ${txt}`);
     return null;
   }
 
   // Solo una prueba half-open exitosa puede cerrar un circuito abierto.
-  supabaseCircuit.recordHealthyResponse();
+  supabaseCircuit.recordHealthyResponse(permit);
   if (method === "DELETE") return null;
   const text = await r.text();
   return text ? JSON.parse(text) : null;
