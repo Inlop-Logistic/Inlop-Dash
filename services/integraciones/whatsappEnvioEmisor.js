@@ -90,7 +90,7 @@ async function listarManifiestosActivosConEnlace({ sbFetch }) {
  * outbox — idempotente por diseño (ver obtenerPorManifiestoYEnlace).
  */
 export async function encolarEnviosIniciales(deps) {
-  const { sbFetch } = deps;
+  const { sbFetch, sbFetchDetallado } = deps;
 
   if (encolarInicialesEnCurso) return { ok: false, motivo: 'tick_en_curso' };
   encolarInicialesEnCurso = true;
@@ -98,6 +98,7 @@ export async function encolarEnviosIniciales(deps) {
     const candidatos = await listarManifiestosActivosConEnlace({ sbFetch });
     const encolados = [];
     const omitidos = [];
+    const errores = [];
 
     for (const fila of candidatos) {
       const telefono = fila.payload?.conductor?.telefono || null;
@@ -113,17 +114,31 @@ export async function encolarEnviosIniciales(deps) {
         continue;
       }
 
-      await encolarPendiente({
+      // El chequeo de arriba es solo un atajo (evita el INSERT en el caso
+      // común) — la idempotencia real ante una carrera concurrente la
+      // resuelve encolarPendiente() interpretando un 409 como
+      // 'ya_existia', nunca como error. Solo 'creado' cuenta como
+      // encolado de verdad; 'ya_existia' se reporta aparte (nunca se
+      // confunde con "encolado por este tick"), y 'error' nunca se marca
+      // como encolado.
+      const resultado = await encolarPendiente({
         manifiesto: fila.manifiesto,
         tipoEvento: 'envio_inicial',
         bloqueNumero: null,
         enlace: fila.enlace_publico,
         telefono,
-      }, { sbFetch });
-      encolados.push(fila.manifiesto);
+      }, { sbFetch, sbFetchDetallado });
+
+      if (resultado.resultado === 'creado') {
+        encolados.push(fila.manifiesto);
+      } else if (resultado.resultado === 'ya_existia') {
+        omitidos.push({ manifiesto: fila.manifiesto, motivo: 'enlace_ya_encolado_concurrente' });
+      } else {
+        errores.push({ manifiesto: fila.manifiesto, error: resultado.error, tipo: resultado.tipoError });
+      }
     }
 
-    return { ok: true, candidatos: candidatos.length, encolados, omitidos };
+    return { ok: true, candidatos: candidatos.length, encolados, omitidos, errores };
   } finally {
     encolarInicialesEnCurso = false;
   }
@@ -140,6 +155,7 @@ export async function encolarEnviosIniciales(deps) {
 export async function procesarRenovaciones(deps) {
   const {
     sbFetch,
+    sbFetchDetallado,
     baseUrl = process.env.PORTAL_V2_BASE_URL || '',
     servicioKey = process.env.DASH_SERVICE_KEY || '',
     fetchFn,
@@ -174,14 +190,25 @@ export async function procesarRenovaciones(deps) {
           continue;
         }
 
-        await encolarPendiente({
+        // Mismo criterio que encolarEnviosIniciales(): solo 'creado' cuenta
+        // como renovación encolada; 'ya_existia' (carrera concurrente con
+        // otro tick/proceso) se reporta aparte, nunca como error ni como
+        // duplicado silencioso; 'error' nunca se confunde con éxito.
+        const resultado = await encolarPendiente({
           manifiesto: fila.manifiesto,
           tipoEvento: 'renovacion',
           bloqueNumero: r.bloque_numero,
           enlace: r.enlace,
           telefono,
-        }, { sbFetch });
-        renovados.push({ manifiesto: fila.manifiesto, bloque_numero: r.bloque_numero });
+        }, { sbFetch, sbFetchDetallado });
+
+        if (resultado.resultado === 'creado') {
+          renovados.push({ manifiesto: fila.manifiesto, bloque_numero: r.bloque_numero });
+        } else if (resultado.resultado === 'ya_existia') {
+          sinRenovar.push({ manifiesto: fila.manifiesto, motivo: 'enlace_ya_encolado_concurrente' });
+        } else {
+          errores.push({ manifiesto: fila.manifiesto, error: resultado.error });
+        }
       } catch (err) {
         errores.push({ manifiesto: fila.manifiesto, error: err.message });
       }

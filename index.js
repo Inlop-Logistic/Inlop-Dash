@@ -249,6 +249,67 @@ async function sbFetch(path, method="GET", body=null, extraHeaders=null) {
   return text ? JSON.parse(text) : null;
 }
 
+/**
+ * Variante de sbFetch() que NUNCA colapsa un resultado no-exitoso a `null`
+ * — devuelve siempre { ok, status, data, error, tipo }, para que el
+ * llamador pueda distinguir una colisión de restricción UNIQUE (409, un
+ * duplicado YA conocido, no un error) de un error de conexión, de
+ * autenticación o de base de datos real. Usada por los pocos consumidores
+ * que necesitan esa distinción (hoy: whatsappEnvioOutbox.encolarPendiente(),
+ * ver auditoría del commit aeadeb6) — sbFetch() en sí NO se modifica, para
+ * no afectar a sus ~300 llamadas existentes en este archivo.
+ *
+ * `tipo` ∈ 'ninguno' (éxito) | 'conflicto' (409, UNIQUE) | 'autenticacion'
+ * (401/403) | 'servidor' (5xx) | 'base_datos' (otro 4xx) | 'conexion' (red,
+ * timeout, DNS — la petición nunca llegó a completarse) | 'desconocido'
+ * (respuesta no-JSON inesperada).
+ *
+ * @returns {Promise<{
+ *   ok: boolean, status: number|null, data: any, error: string|null,
+ *   tipo: 'ninguno'|'conflicto'|'autenticacion'|'servidor'|'base_datos'|'conexion'|'desconocido',
+ * }>} — nunca lanza.
+ */
+async function sbFetchDetallado(path, method = "GET", body = null, extraHeaders = null) {
+  const headers = extraHeaders ? { ...SB_HEADERS, ...extraHeaders } : SB_HEADERS;
+  const opts = { method, headers };
+  if (body) opts.body = JSON.stringify(body);
+
+  let r;
+  try {
+    r = await fetchConTimeout(`${SB_URL}${path}`, opts);
+  } catch (err) {
+    return { ok: false, status: null, data: null, error: `Supabase inalcanzable: ${err.message}`, tipo: 'conexion' };
+  }
+
+  const texto = await r.text();
+  let data = null;
+  let errorDeParseo = null;
+  if (texto) {
+    try { data = JSON.parse(texto); } catch (err) { errorDeParseo = err; }
+  }
+
+  if (!r.ok) {
+    console.error(`Supabase ${method} ${path} → ${r.status}: ${texto}`);
+    let tipo = 'desconocido';
+    if (r.status === 401 || r.status === 403) tipo = 'autenticacion';
+    else if (r.status === 409) tipo = 'conflicto';
+    else if (r.status >= 500) tipo = 'servidor';
+    else if (r.status >= 400) tipo = 'base_datos';
+    const detalle = data?.message || data?.hint || texto || `Supabase respondió ${r.status}`;
+    return { ok: false, status: r.status, data, error: String(detalle).slice(0, 2000), tipo };
+  }
+
+  if (errorDeParseo) {
+    return {
+      ok: false, status: r.status, data: null,
+      error: `Respuesta no-JSON de Supabase (HTTP ${r.status}): ${errorDeParseo.message}`,
+      tipo: 'desconocido',
+    };
+  }
+
+  return { ok: true, status: r.status, data, error: null, tipo: 'ninguno' };
+}
+
 // ⚠️ DEPRECATED (Sprint 5.0 — Notification Orchestrator, ver merge 2026-07-19):
 // enviarPush() ya no tiene ningún call site. syncSolicitudes despacha push
 // vía publishBusinessEvent() → services/channels/pushChannel.js, que cubre
@@ -6819,7 +6880,7 @@ async function tickReconciliarManifiestos(origen) {
 //                                  entregas estancadas en 'enviado'.
 async function tickEncolarEnviosWhatsapp(origen) {
   try {
-    const r = await encolarEnviosIniciales({ sbFetch });
+    const r = await encolarEnviosIniciales({ sbFetch, sbFetchDetallado });
     if (!r.ok) {
       if (r.motivo !== 'tick_en_curso') console.warn(`[WHATSAPP INSPECCIONES] (${origen}) encolar omitido: ${r.motivo}`);
       return;
@@ -6850,7 +6911,7 @@ async function tickEnviarWhatsapp(origen) {
 
 async function tickProcesarRenovacionesWhatsapp(origen) {
   try {
-    const r = await procesarRenovaciones({ sbFetch });
+    const r = await procesarRenovaciones({ sbFetch, sbFetchDetallado });
     if (!r.ok && r.motivo === 'tick_en_curso') return;
     if (r.renovados?.length || r.errores?.length) {
       console.log(`[WHATSAPP INSPECCIONES] (${origen}) renovación — candidatos: ${r.candidatos} | renovados: ${r.renovados.length} | errores: ${r.errores.length}`);

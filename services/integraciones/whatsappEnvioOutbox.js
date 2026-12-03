@@ -30,26 +30,76 @@ export async function obtenerPorManifiestoYEnlace(manifiesto, enlaceHash, { sbFe
 }
 
 /**
- * Encola una obligación de envío nueva. Nunca se llama para un (manifiesto,
- * enlace) que obtenerPorManifiestoYEnlace() ya haya encontrado — por eso
- * usa POST simple (no upsert): dos encolamientos del mismo enlace exacto
- * violarían la restricción UNIQUE de la migración y el llamador debe
- * tratar eso como "ya existe", nunca reintentar el POST.
+ * Encola una obligación de envío nueva, o reconoce que ya existe.
+ *
+ * El llamador normalmente ya comprobó con obtenerPorManifiestoYEnlace()
+ * que este (manifiesto, enlace) no está encolado — pero esa comprobación
+ * es un SELECT y este es un INSERT posterior, separados: dos ticks
+ * concurrentes (o dos instancias del proceso) pueden pasar ambos el
+ * chequeo antes de que cualquiera inserte. La corrección real nunca puede
+ * depender solo de ese chequeo previo — depende de intentar el INSERT y
+ * de interpretar correctamente lo que Supabase/PostgREST responde:
+ *
+ *   - 2xx                → 'creado'. La fila realmente se insertó.
+ *   - 409 (UNIQUE(manifiesto, enlace_hash)) → 'ya_existia'. Alguien (este
+ *     mismo llamador en un intento anterior, u otro proceso concurrente)
+ *     ya encoló este enlace exacto — se recupera la fila real (nunca se
+ *     asume su contenido) y se trata como éxito idempotente, NUNCA como
+ *     error.
+ *   - cualquier otra falla (conexión, autenticación, 5xx, respuesta
+ *     no-JSON) → 'error'. Nunca se reporta como encolado ni como
+ *     duplicado conocido — el llamador debe poder diferenciarlo y
+ *     reintentar en el próximo tick.
+ *
+ * Nunca se usa sbFetch() (que colapsa cualquier no-2xx a `null`, sin forma
+ * de distinguir un 409 esperado de un 500/401/timeout real) — se usa
+ * sbFetchDetallado(), que preserva status/tipo. Ver auditoría del commit
+ * aeadeb6.
+ *
+ * @returns {Promise<{
+ *   resultado: 'creado'|'ya_existia'|'error',
+ *   fila: object|null,
+ *   error: string|null,
+ *   tipoError: string|null,
+ * }>}
  */
-export async function encolarPendiente({ manifiesto, tipoEvento, bloqueNumero, enlace, telefono }, { sbFetch }) {
+export async function encolarPendiente({ manifiesto, tipoEvento, bloqueNumero, enlace, telefono }, { sbFetch, sbFetchDetallado }) {
   const ahora = new Date().toISOString();
-  return sbFetch('/whatsapp_envios_outbox', 'POST', [{
+  const hash = calcularHashEnlace(enlace);
+
+  const respuesta = await sbFetchDetallado('/whatsapp_envios_outbox', 'POST', [{
     manifiesto,
     tipo_evento: tipoEvento,
     bloque_numero: bloqueNumero ?? null,
     enlace,
-    enlace_hash: calcularHashEnlace(enlace),
+    enlace_hash: hash,
     telefono,
     estado_entrega: 'pendiente',
     intentos: 0,
     proximo_intento_en: ahora,
     actualizado_en: ahora,
   }], { 'Prefer': 'return=representation' });
+
+  if (respuesta.ok) {
+    return { resultado: 'creado', fila: respuesta.data?.[0] ?? null, error: null, tipoError: null };
+  }
+
+  if (respuesta.tipo === 'conflicto') {
+    const existente = await obtenerPorManifiestoYEnlace(manifiesto, hash, { sbFetch });
+    if (existente) {
+      return { resultado: 'ya_existia', fila: existente, error: null, tipoError: null };
+    }
+    // No debería ocurrir (el 409 implica que la fila existe), pero si la
+    // transacción concurrente aún no es visible, no se inventa éxito: se
+    // reporta como error real para que el llamador reintente.
+    return {
+      resultado: 'error', fila: null,
+      error: 'Conflicto UNIQUE recibido pero la fila no es visible aún (posible lectura no consistente)',
+      tipoError: 'conflicto_no_verificable',
+    };
+  }
+
+  return { resultado: 'error', fila: null, error: respuesta.error, tipoError: respuesta.tipo };
 }
 
 /** Filas listas para (re)enviar: pendientes/fallidas cuyo backoff ya venció. */
