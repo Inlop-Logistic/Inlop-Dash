@@ -83,7 +83,24 @@ const SB_STORAGE_URL = 'https://gtyydandwcgoaratmnqh.supabase.co/storage/v1';
 // persistenceLayer.js ya antepone /rest/v1/cumplidos a cada ruta — se retira
 // aquí para no duplicarlo.
 const SB_ROOT_URL = SB_URL.replace(/\/rest\/v1$/, '');
-const controltSbFetch = makeSbFetchAdapter(SB_ROOT_URL, SB_KEY);
+const controltSbFetchRaw = makeSbFetchAdapter(SB_ROOT_URL, SB_KEY);
+// tripService/persistenceLayer usa un contrato distinto; también debe pasar por
+// el mismo circuito para que no exista una ruta alternativa que siga escribiendo.
+const controltSbFetch = async (path, opts = {}) => {
+  if (!supabaseCircuit.tryAcquire()) {
+    return { data: null, error: { code: 'SUPABASE_CIRCUIT_OPEN', message: 'Supabase temporalmente bloqueado tras HTTP 402' }, status: 503 };
+  }
+  try {
+    const result = await controltSbFetchRaw(path, opts);
+    if (result.status === 402) supabaseCircuit.recordPaymentRequired();
+    else if (result.error) supabaseCircuit.recordRequestError();
+    else supabaseCircuit.recordHealthyResponse();
+    return result;
+  } catch (error) {
+    supabaseCircuit.recordRequestError();
+    throw error;
+  }
+};
 
 // Helper para Supabase Storage (bucket cumplidos).
 // body puede ser un Buffer (upload binario) u objeto JSON (list/sign/delete).
@@ -93,6 +110,7 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
     'Authorization': `Bearer ${SB_KEY}`,
     ...extraHeaders,
   };
+  if (!supabaseCircuit.tryAcquire()) return null;
   const opts = { method, headers };
   if (body !== null) {
     if (Buffer.isBuffer(body)) {
@@ -102,12 +120,21 @@ async function sbStorageFetch(path, method = 'GET', body = null, extraHeaders = 
       opts.body = JSON.stringify(body);
     }
   }
-  const r = await fetchConTimeout(`${SB_STORAGE_URL}${path}`, opts, 30_000);
+  let r;
+  try {
+    r = await fetchConTimeout(`${SB_STORAGE_URL}${path}`, opts, 30_000);
+  } catch (error) {
+    supabaseCircuit.recordRequestError();
+    throw error;
+  }
   if (!r.ok) {
     const txt = await r.text();
+    if (r.status === 402) supabaseCircuit.recordPaymentRequired();
+    else supabaseCircuit.recordRequestError();
     console.error(`SB Storage ${method} ${path} → ${r.status}: ${txt}`);
     return null;
   }
+  supabaseCircuit.recordHealthyResponse();
   if (method === 'DELETE') return null;
   const text = await r.text();
   return text ? JSON.parse(text) : null;
