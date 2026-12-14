@@ -2,34 +2,39 @@
  * services/whatsapp/whatsappProvider.js — Adaptador del proveedor WhatsApp
  * Business API (integración WhatsApp + notificaciones internas).
  *
- * VERIFICACIÓN EXPLÍCITA (tarea): no hay ninguna cuenta ni credencial de
- * WhatsApp configurada en este repositorio ni en el entorno de este
- * proceso — `services/notificationOrchestrator.js` lo documenta como
- * "pendiente de aprobación de sprint futuro", y
- * `docs/NOTIFICATION_SYSTEM_ARCHITECTURE.md:688` solo RECOMIENDA Meta Cloud
- * API / 360dialog para un sprint (7.1) que nunca se construyó. Este
- * adaptador se implementa sin inventar ningún token, número ni plantilla:
- * lee únicamente variables de entorno, y si faltan, `estaConfigurado()`
- * devuelve false y `enviar()` responde `{ ok:false, error:'WHATSAPP_NO_CONFIGURADO...' }`
- * SIN intentar ninguna llamada HTTP — nunca lanza, nunca simula un envío
- * exitoso, nunca bloquea el resto del proceso.
+ * ⚠️ CORRECCIÓN FASE 2 — HALLAZGO CRÍTICO H-1 (AUDITORIA_FASE_2_WHATSAPP.md):
+ * envío duplicado no coordinado entre Dash y Portal V2.
  *
- * Proveedor por defecto: Meta Cloud API directo (POST .../messages). Patrón
- * *lazy client* — las credenciales se leen en cada llamada, no al cargar el
- * módulo, igual que recomienda la arquitectura de notificaciones existente
- * para el canal WhatsApp de clientes (nunca construido, mismo principio).
- * Cambiar de proveedor (ej. 360dialog) es un cambio aislado a este archivo.
+ * Antes de esta corrección, este archivo hacía la llamada real a la Graph
+ * API de Meta desde Dash, en paralelo y sin ninguna coordinación con la
+ * tubería de envío de Portal V2 (WhatsappClient/EnviarWhatsappJob), que
+ * detecta exactamente los mismos eventos (manifiesto sincronizado con
+ * enlace, bloque renovado) de forma independiente. El interruptor
+ * administrativo `envios_automaticos_activos` de Portal V2 nunca gobernó
+ * esta tubería — apagarlo en el panel no detenía el envío desde aquí.
  *
- * Variables de entorno (ninguna tiene valor por defecto no vacío — fail
- * closed real, no solo documentado):
- *   WHATSAPP_PROVIDER            (informativo; hoy solo soporta Meta Cloud API)
- *   WHATSAPP_API_TOKEN           (token de acceso del número de WhatsApp Business)
- *   WHATSAPP_PHONE_NUMBER_ID     (id del número remitente en Meta)
- *   WHATSAPP_TEMPLATE_INSPECCION (nombre de la plantilla aprobada por Meta — envío inicial)
- *   WHATSAPP_TEMPLATE_RENOVACION (nombre de la plantilla aprobada por Meta — renovación de bloque)
+ * Decisión arquitectónica (autorizada): Portal V2 es ahora el ÚNICO
+ * responsable de enviar mensajes WhatsApp mediante Meta Cloud API. Dash
+ * conserva la sincronización de manifiestos, su outbox y el proceso de
+ * renovación (sigue preguntándole a Portal V2 si ya corresponde renovar un
+ * bloque — ver whatsappEnvioEmisor.js:procesarRenovaciones()), pero ya no
+ * envía WhatsApp directamente. No se pierde funcionalidad real: Portal V2
+ * ya encola y envía el mismo mensaje desde su propio lado en cuanto recibe
+ * el manifiesto o confirma la renovación (WhatsappEnvioService::
+ * encolarEnvioInicial()/encolarRenovacion()) — la tubería de Dash era
+ * exactamente redundante con esa.
+ *
+ * `enviar()` ahora está bloqueada de forma INCONDICIONAL: el bloqueo se
+ * evalúa antes de leer cualquier variable de entorno, así que ningún valor
+ * futuro de WHATSAPP_API_TOKEN/WHATSAPP_PHONE_NUMBER_ID/plantillas puede
+ * reactivar el envío desde Dash. Revertir esto exige un cambio de código
+ * explícito y revisado — nunca una variable de entorno ni una credencial.
+ *
+ * `estaConfigurado()` se conserva sin cambios de comportamiento (solo
+ * informa si las variables de entorno siguen presentes, para el log de
+ * arranque) — ya NO gobierna si se envía o no; eso lo decide únicamente el
+ * bloqueo incondicional de `enviar()`.
  */
-
-const DEFAULT_TIMEOUT_MS = 10_000;
 
 function leerConfiguracion() {
   return {
@@ -41,113 +46,30 @@ function leerConfiguracion() {
   };
 }
 
-/** @returns {boolean} true solo si TODO lo necesario para el envío inicial está presente. */
+/**
+ * Informativo únicamente (usado solo por el log de arranque de index.js).
+ * Ya no gobierna si `enviar()` puede enviar — ver corrección Fase 2 (H-1)
+ * en el docblock de arriba.
+ * @returns {boolean} true solo si TODO lo necesario para el envío inicial está presente.
+ */
 export function estaConfigurado() {
   const cfg = leerConfiguracion();
   return Boolean(cfg.apiToken && cfg.phoneNumberId && cfg.templateInspeccion);
 }
 
-async function fetchConTimeout(fetchFn, url, opts, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchFn(url, { ...opts, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /**
  * @param {{ telefono: string, enlace: string, tipoEvento: 'envio_inicial'|'renovacion', manifiesto: string }} datos
- *   `telefono` — 10 dígitos colombianos ya validados por extraerTelefono()
- *   (nunca se valida de nuevo aquí; si no viene, se rechaza explícitamente).
  * @param {{ fetchFn?: Function, timeoutMs?: number }} [opts]
- * @returns {Promise<{
- *   ok: boolean,
- *   status?: number,
- *   proveedorMessageId?: string|null,
- *   error?: string,
- * }>} — nunca lanza; cualquier falla (configuración, red, proveedor) se
- *   traduce en ok:false con un error descriptivo, para que el llamador
- *   decida el reintento.
+ * @returns {Promise<{ ok: boolean, bloqueado?: boolean, status?: number, proveedorMessageId?: string|null, error?: string }>}
+ *   Desde la corrección Fase 2 (hallazgo H-1), SIEMPRE devuelve
+ *   `{ ok:false, bloqueado:true, error:'EMISOR_CENTRALIZADO_EN_PORTAL_V2...' }`
+ *   sin leer ninguna variable de entorno ni hacer ninguna llamada HTTP a
+ *   Meta. Portal V2 es el único emisor real de WhatsApp del sistema.
  */
 export async function enviar(datos, opts = {}) {
-  const cfg = leerConfiguracion();
-  const { fetchFn = fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = opts;
-
-  if (!cfg.apiToken || !cfg.phoneNumberId) {
-    return {
-      ok: false,
-      error: 'WHATSAPP_NO_CONFIGURADO: faltan WHATSAPP_API_TOKEN/WHATSAPP_PHONE_NUMBER_ID — proveedor no habilitado',
-    };
-  }
-
-  const nombrePlantilla = datos.tipoEvento === 'renovacion' ? cfg.templateRenovacion : cfg.templateInspeccion;
-  if (!nombrePlantilla) {
-    return {
-      ok: false,
-      error: `WHATSAPP_NO_CONFIGURADO: falta la plantilla aprobada para tipo_evento=${datos.tipoEvento}`,
-    };
-  }
-
-  if (!datos.telefono) {
-    return { ok: false, error: 'TELEFONO_INVALIDO: no hay un teléfono válido para este manifiesto' };
-  }
-  if (!datos.enlace) {
-    return { ok: false, error: 'ENLACE_FALTANTE: no hay enlace de inspección para enviar' };
-  }
-
-  // Meta Cloud API — POST /{version}/{phone_number_id}/messages. Plantilla
-  // con un único parámetro de cuerpo: el enlace de inspección. El mensaje
-  // "de texto libre" nunca se usa como primer contacto (Meta lo rechaza
-  // fuera de una ventana de 24h de conversación abierta por el usuario).
-  const url = `https://graph.facebook.com/v19.0/${cfg.phoneNumberId}/messages`;
-  const cuerpoSolicitud = {
-    messaging_product: 'whatsapp',
-    to: `57${datos.telefono}`,
-    type: 'template',
-    template: {
-      name: nombrePlantilla,
-      language: { code: 'es_CO' },
-      components: [
-        { type: 'body', parameters: [{ type: 'text', text: datos.enlace }] },
-      ],
-    },
-  };
-
-  let respuesta;
-  try {
-    respuesta = await fetchConTimeout(fetchFn, url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${cfg.apiToken}`,
-      },
-      body: JSON.stringify(cuerpoSolicitud),
-    }, timeoutMs);
-  } catch (err) {
-    return { ok: false, error: `Proveedor WhatsApp inalcanzable: ${err.message}` };
-  }
-
-  let cuerpoRespuesta = null;
-  try {
-    const texto = await respuesta.text();
-    cuerpoRespuesta = texto ? JSON.parse(texto) : null;
-  } catch (err) {
-    return { ok: false, status: respuesta.status, error: `Respuesta no-JSON del proveedor (HTTP ${respuesta.status}): ${err.message}` };
-  }
-
-  if (!respuesta.ok) {
-    return {
-      ok: false,
-      status: respuesta.status,
-      error: cuerpoRespuesta?.error?.message || `Proveedor WhatsApp respondió ${respuesta.status}`,
-    };
-  }
-
   return {
-    ok: true,
-    status: respuesta.status,
-    proveedorMessageId: cuerpoRespuesta?.messages?.[0]?.id || null,
+    ok: false,
+    bloqueado: true,
+    error: 'EMISOR_CENTRALIZADO_EN_PORTAL_V2: Dash ya no envía WhatsApp directamente (corrección Fase 2, hallazgo crítico H-1 de AUDITORIA_FASE_2_WHATSAPP.md). Portal V2 es el único emisor del sistema.',
   };
 }

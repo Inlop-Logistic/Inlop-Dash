@@ -6853,31 +6853,40 @@ async function tickReconciliarManifiestos(origen) {
 }
 
 // ─── WHATSAPP AL CONDUCTOR + RENOVACIÓN DE BLOQUE (INSPECCIONES) ───────────
-// Cuatro jobs independientes, mismo patrón que los de SYNC MANIFIESTOS
-// arriba: toda la lógica vive en services/integraciones/whatsappEnvioEmisor.js
-// (y whatsappEnvioOutbox.js/whatsappProvider.js/portalV2Client.js) — aquí
-// solo se inyectan dependencias del proceso y se registra el log.
+// ⚠️ CORRECCIÓN FASE 2 — HALLAZGO CRÍTICO H-1 (AUDITORIA_FASE_2_WHATSAPP.md):
+// Portal V2 es ahora el ÚNICO responsable de enviar mensajes WhatsApp.
+// encolarEnviosIniciales() y enviarPendientesWhatsapp() (en
+// whatsappEnvioEmisor.js) están deshabilitadas y ya no leen ni escriben
+// nada — se dejan programadas abajo a propósito, sin costo real (cada una
+// devuelve de inmediato sin tocar Supabase), para que el log de arranque y
+// los de cada tick seguirán confirmando en caliente que el bloqueo sigue
+// activo. whatsappProvider.enviar() además está bloqueada de forma
+// incondicional en su propio archivo (defensa en profundidad).
 //
-//   tickEncolarEnviosWhatsapp    — detecta manifiestos activos ya
-//                                  confirmados por Portal V2 (con teléfono y
-//                                  enlace válidos) y encola el envío inicial.
-//                                  Ventana corta (60s), igual que
-//                                  tickEncolarManifiestos: depende del mismo
-//                                  manifiesto_sync_outbox ya sincronizado.
-//   tickEnviarWhatsapp           — llama al proveedor para lo que el outbox
-//                                  marca listo. Ventana corta (30s).
-//   tickProcesarRenovacionesWhatsapp — le pregunta a Portal V2 (única
-//                                  autoridad) si el bloque de cada
+//   tickEncolarEnviosWhatsapp    — DESHABILITADO (ver arriba). Portal V2 ya
+//                                  encola el envío inicial al recibir y
+//                                  confirmar el manifiesto.
+//   tickEnviarWhatsapp           — DESHABILITADO (ver arriba). El envío real
+//                                  a Meta vive solo en Portal V2.
+//   tickProcesarRenovacionesWhatsapp — SIGUE ACTIVO: le pregunta a Portal V2
+//                                  (única autoridad) si el bloque de cada
 //                                  manifiesto activo ya venció sus 7 días.
-//                                  Llamarlo seguido es seguro e idempotente
-//                                  (Portal V2 responde renovado:false sin
-//                                  efecto si aún no corresponde) pero la
-//                                  vigencia es de días, no de segundos — 30
-//                                  minutos evita carga innecesaria sin
-//                                  arriesgar la precisión del vencimiento.
-//   tickReconciliarWhatsapp      — ventana larga (15min), igual que
+//                                  Ya no encola su propio envío de WhatsApp
+//                                  tras la renovación (Portal V2 lo hace
+//                                  desde su lado). Llamarlo seguido es
+//                                  seguro e idempotente (Portal V2 responde
+//                                  renovado:false sin efecto si aún no
+//                                  corresponde) pero la vigencia es de días,
+//                                  no de segundos — 30 minutos evita carga
+//                                  innecesaria sin arriesgar la precisión
+//                                  del vencimiento.
+//   tickReconciliarWhatsapp      — SIGUE ACTIVO sin cambios: ventana larga
+//                                  (15min), igual que
 //                                  tickReconciliarManifiestos: reabre
-//                                  entregas estancadas en 'enviado'.
+//                                  entregas estancadas en 'enviado' del
+//                                  outbox existente (nunca reactiva un
+//                                  envío real, porque enviarPendientesWhatsapp()
+//                                  ya no envía nada).
 async function tickEncolarEnviosWhatsapp(origen) {
   try {
     const r = await encolarEnviosIniciales({ sbFetch, sbFetchDetallado });
@@ -6940,7 +6949,7 @@ app.listen(PORT, async () => {
   let portalV2Host = 'no configurada';
   try { portalV2Host = portalV2Url ? new URL(portalV2Url).host : 'no configurada'; } catch (_) { portalV2Host = 'URL inválida'; }
   console.log(`[SYNC MANIFIESTOS] Runtime | URL configurada: ${Boolean(portalV2Url)} | destino: ${portalV2Host} | DASH_SERVICE_KEY: ${Boolean((process.env.DASH_SERVICE_KEY || '').trim())}`);
-  console.log(`[WHATSAPP INSPECCIONES] Runtime | proveedor configurado: ${whatsappEstaConfigurado()} — ver services/whatsapp/whatsappProvider.js (WHATSAPP_API_TOKEN/WHATSAPP_PHONE_NUMBER_ID/WHATSAPP_TEMPLATE_INSPECCION)`);
+  console.log(`[WHATSAPP INSPECCIONES] Runtime | emisor de Dash DESHABILITADO (corrección Fase 2, hallazgo H-1 — Portal V2 es el único emisor) | variables de proveedor aún presentes: ${whatsappEstaConfigurado()} (informativo, no reactiva el envío) — ver services/whatsapp/whatsappProvider.js`);
   console.log(`🚀 INLOP Torre de Control — Servidor iniciado en puerto ${PORT}`);
   console.log(`📊 Sync: viajes cada 60s | solicitudes cada 65s | planeados cada 5min | reportes automáticos cada 60s`);
 
