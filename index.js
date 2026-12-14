@@ -27,12 +27,12 @@ import { requireErpOrServicio } from './services/rbac/serviceAuth.js';
 import { validarEstadoHumano } from './services/cumplidos/dominioEstados.js';
 import { obtenerInspeccionConsolidada } from './services/integraciones/inspeccionConsolidada.js';
 import { encolarCandidatos, enviarPendientes, reconciliar } from './services/integraciones/manifiestoSyncEmisor.js';
-import {
-  encolarEnviosIniciales,
-  procesarRenovaciones,
-  enviarPendientesWhatsapp,
-  reconciliar as reconciliarWhatsapp,
-} from './services/integraciones/whatsappEnvioEmisor.js';
+// Limpieza final H-1: encolarEnviosIniciales(), enviarPendientesWhatsapp() y
+// reconciliar() siguen existiendo y probándose en whatsappEnvioEmisor.js
+// (por si se necesitan invocar manualmente más adelante), pero ya no se
+// importan aquí porque sus ticks se retiraron del scheduler — ver el
+// bloque de comentarios más abajo.
+import { procesarRenovaciones } from './services/integraciones/whatsappEnvioEmisor.js';
 import { estaConfigurado as whatsappEstaConfigurado } from './services/whatsapp/whatsappProvider.js';
 
 // ─── TIMEOUT EN LLAMADAS SALIENTES (Hotfix RC v1.0) ────────────────────
@@ -6853,71 +6853,57 @@ async function tickReconciliarManifiestos(origen) {
 }
 
 // ─── WHATSAPP AL CONDUCTOR + RENOVACIÓN DE BLOQUE (INSPECCIONES) ───────────
-// ⚠️ CORRECCIÓN FASE 2 — HALLAZGO CRÍTICO H-1 (AUDITORIA_FASE_2_WHATSAPP.md):
-// Portal V2 es ahora el ÚNICO responsable de enviar mensajes WhatsApp.
-// encolarEnviosIniciales() y enviarPendientesWhatsapp() (en
-// whatsappEnvioEmisor.js) están deshabilitadas y ya no leen ni escriben
-// nada — se dejan programadas abajo a propósito, sin costo real (cada una
-// devuelve de inmediato sin tocar Supabase), para que el log de arranque y
-// los de cada tick seguirán confirmando en caliente que el bloqueo sigue
-// activo. whatsappProvider.enviar() además está bloqueada de forma
-// incondicional en su propio archivo (defensa en profundidad).
+// ⚠️ LIMPIEZA FINAL DE LA CORRECCIÓN FASE 2 — HALLAZGO CRÍTICO H-1
+// (AUDITORIA_FASE_2_WHATSAPP.md): Portal V2 es el ÚNICO responsable de
+// enviar mensajes WhatsApp. Los ticks que antes encolaban/enviaban/
+// reconciliaban el envío propio de Dash (ya deshabilitados sin efecto
+// desde el commit anterior de esta corrección) se RETIRAN aquí por
+// completo del scheduler — ya no se programan ni se ejecutan nunca, en vez
+// de seguir corriendo como no-ops. whatsappProvider.enviar() sigue además
+// bloqueada de forma incondicional en su propio archivo (defensa en
+// profundidad, sin cambios en esta limpieza).
 //
-//   tickEncolarEnviosWhatsapp    — DESHABILITADO (ver arriba). Portal V2 ya
-//                                  encola el envío inicial al recibir y
-//                                  confirmar el manifiesto.
-//   tickEnviarWhatsapp           — DESHABILITADO (ver arriba). El envío real
-//                                  a Meta vive solo en Portal V2.
-//   tickProcesarRenovacionesWhatsapp — SIGUE ACTIVO: le pregunta a Portal V2
-//                                  (única autoridad) si el bloque de cada
-//                                  manifiesto activo ya venció sus 7 días.
-//                                  Ya no encola su propio envío de WhatsApp
-//                                  tras la renovación (Portal V2 lo hace
-//                                  desde su lado). Llamarlo seguido es
-//                                  seguro e idempotente (Portal V2 responde
-//                                  renovado:false sin efecto si aún no
-//                                  corresponde) pero la vigencia es de días,
-//                                  no de segundos — 30 minutos evita carga
-//                                  innecesaria sin arriesgar la precisión
-//                                  del vencimiento.
-//   tickReconciliarWhatsapp      — SIGUE ACTIVO sin cambios: ventana larga
-//                                  (15min), igual que
-//                                  tickReconciliarManifiestos: reabre
-//                                  entregas estancadas en 'enviado' del
-//                                  outbox existente (nunca reactiva un
-//                                  envío real, porque enviarPendientesWhatsapp()
-//                                  ya no envía nada).
-async function tickEncolarEnviosWhatsapp(origen) {
-  try {
-    const r = await encolarEnviosIniciales({ sbFetch, sbFetchDetallado });
-    if (!r.ok) {
-      if (r.motivo !== 'tick_en_curso') console.warn(`[WHATSAPP INSPECCIONES] (${origen}) encolar omitido: ${r.motivo}`);
-      return;
-    }
-    if (r.encolados.length) {
-      console.log(`[WHATSAPP INSPECCIONES] (${origen}) candidatos: ${r.candidatos} | encolados: ${r.encolados.length} | omitidos: ${r.omitidos.length}`);
-    }
-  } catch (e) {
-    console.error(`[WHATSAPP INSPECCIONES] (${origen}) Error inesperado al encolar:`, e.message);
-  }
-}
-
-async function tickEnviarWhatsapp(origen) {
-  try {
-    const r = await enviarPendientesWhatsapp({ sbFetch });
-    if (!r.ok && r.motivo === 'tick_en_curso') return;
-    if (r.enviados?.length) {
-      const errores = r.fallidos.slice(0, 3).map(f => `${f.manifiesto}: ${f.error}`).join(' | ');
-      console.log(`[WHATSAPP INSPECCIONES] (${origen}) enviados: ${r.enviados.length} | confirmados: ${r.confirmados.length} | fallidos: ${r.fallidos.length}${errores ? ` | detalle: ${errores}` : ''}`);
-    }
-    if (r.fallosReportados?.length) {
-      console.log(`[WHATSAPP INSPECCIONES] (${origen}) fallos definitivos reportados a Portal V2: ${r.fallosReportados.length}`);
-    }
-  } catch (e) {
-    console.error(`[WHATSAPP INSPECCIONES] (${origen}) Error inesperado al enviar:`, e.message);
-  }
-}
-
+//   tickEncolarEnviosWhatsapp    — RETIRADO. Portal V2 ya encola el envío
+//                                  inicial al recibir y confirmar el
+//                                  manifiesto (encolarEnviosIniciales()
+//                                  sigue existiendo en whatsappEnvioEmisor.js
+//                                  para quien quiera invocarla manualmente,
+//                                  pero ya no se importa ni se programa aquí).
+//   tickEnviarWhatsapp           — RETIRADO. El envío real a Meta vive solo
+//                                  en Portal V2 (enviarPendientesWhatsapp()
+//                                  igual de disponible para uso manual).
+//   tickReconciliarWhatsapp      — RETIRADO. Auditoría antes de retirarlo
+//                                  (ver AUDITORIA_LIMPIEZA_H1.md): solo hace
+//                                  UPDATE de filas ya 'enviado' a 'pendiente'
+//                                  (listarEstancadas()/reabrirParaReintento()
+//                                  en whatsappEnvioOutbox.js), nunca DELETE —
+//                                  ninguna tabla, fila ni historial se borra
+//                                  al retirarlo. Como enviarPendientesWhatsapp()
+//                                  ya no marca ninguna fila como 'enviado'
+//                                  desde el commit anterior, ninguna fila
+//                                  nueva puede volver a quedar estancada en
+//                                  ese estado — solo quedarían filas
+//                                  históricas, previas a esa corrección, que
+//                                  simplemente conservan su estado 'enviado'
+//                                  para siempre en vez de volver a
+//                                  'pendiente'; en ambos casos nadie vuelve
+//                                  a procesarlas, así que no hay diferencia
+//                                  funcional real. reconciliar() se conserva
+//                                  en whatsappEnvioEmisor.js, sin cambios,
+//                                  para invocación manual si alguna vez hace
+//                                  falta revisar ese historial.
+//   tickProcesarRenovacionesWhatsapp — SIGUE ACTIVO, sin cambios: le
+//                                  pregunta a Portal V2 (única autoridad) si
+//                                  el bloque de cada manifiesto activo ya
+//                                  venció sus 7 días. Ya no encola su propio
+//                                  envío de WhatsApp tras la renovación
+//                                  (Portal V2 lo hace desde su lado).
+//                                  Llamarlo seguido es seguro e idempotente
+//                                  (Portal V2 responde renovado:false sin
+//                                  efecto si aún no corresponde) pero la
+//                                  vigencia es de días, no de segundos — 30
+//                                  minutos evita carga innecesaria sin
+//                                  arriesgar la precisión del vencimiento.
 async function tickProcesarRenovacionesWhatsapp(origen) {
   try {
     const r = await procesarRenovaciones({ sbFetch, sbFetchDetallado });
@@ -6930,18 +6916,6 @@ async function tickProcesarRenovacionesWhatsapp(origen) {
   }
 }
 
-async function tickReconciliarWhatsapp(origen) {
-  try {
-    const r = await reconciliarWhatsapp({ sbFetch });
-    if (!r.ok && r.motivo === 'tick_en_curso') return;
-    if (r.reabiertas?.length) {
-      console.log(`[WHATSAPP INSPECCIONES] (${origen}) reconciliación — reabiertas: ${r.reabiertas.length}`);
-    }
-  } catch (e) {
-    console.error(`[WHATSAPP INSPECCIONES] (${origen}) Error inesperado al reconciliar:`, e.message);
-  }
-}
-
 // ─── INICIO ─────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
@@ -6949,7 +6923,7 @@ app.listen(PORT, async () => {
   let portalV2Host = 'no configurada';
   try { portalV2Host = portalV2Url ? new URL(portalV2Url).host : 'no configurada'; } catch (_) { portalV2Host = 'URL inválida'; }
   console.log(`[SYNC MANIFIESTOS] Runtime | URL configurada: ${Boolean(portalV2Url)} | destino: ${portalV2Host} | DASH_SERVICE_KEY: ${Boolean((process.env.DASH_SERVICE_KEY || '').trim())}`);
-  console.log(`[WHATSAPP INSPECCIONES] Runtime | emisor de Dash DESHABILITADO (corrección Fase 2, hallazgo H-1 — Portal V2 es el único emisor) | variables de proveedor aún presentes: ${whatsappEstaConfigurado()} (informativo, no reactiva el envío) — ver services/whatsapp/whatsappProvider.js`);
+  console.log(`[WHATSAPP INSPECCIONES] Runtime | emisor de Dash RETIRADO del scheduler (limpieza final Fase 2, hallazgo H-1 — Portal V2 es el único emisor); tickProcesarRenovacionesWhatsapp sigue activo | variables de proveedor aún presentes: ${whatsappEstaConfigurado()} (informativo, no reactiva el envío) — ver services/whatsapp/whatsappProvider.js`);
   console.log(`🚀 INLOP Torre de Control — Servidor iniciado en puerto ${PORT}`);
   console.log(`📊 Sync: viajes cada 60s | solicitudes cada 65s | planeados cada 5min | reportes automáticos cada 60s`);
 
@@ -6988,9 +6962,9 @@ app.listen(PORT, async () => {
   setInterval(() => tickEnviarManifiestos('scheduler'),      30 * 1000);
   setInterval(() => tickReconciliarManifiestos('scheduler'), 15 * 60 * 1000);
 
-  await tickEncolarEnviosWhatsapp('inicio-servidor');
-  setInterval(() => tickEncolarEnviosWhatsapp('scheduler'),         60 * 1000);
-  setInterval(() => tickEnviarWhatsapp('scheduler'),                30 * 1000);
+  // tickEncolarEnviosWhatsapp, tickEnviarWhatsapp y tickReconciliarWhatsapp
+  // se retiraron del scheduler (limpieza final Fase 2, hallazgo H-1) — ver
+  // el bloque de comentarios junto a tickProcesarRenovacionesWhatsapp más
+  // arriba.
   setInterval(() => tickProcesarRenovacionesWhatsapp('scheduler'),  30 * 60 * 1000);
-  setInterval(() => tickReconciliarWhatsapp('scheduler'),           15 * 60 * 1000);
 });
