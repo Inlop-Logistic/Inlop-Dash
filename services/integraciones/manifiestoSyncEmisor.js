@@ -143,6 +143,7 @@ export async function encolarCandidatos(deps) {
 export async function enviarPendientes(deps) {
   const {
     sbFetch,
+    sbFetchDetallado,
     baseUrl = process.env.PORTAL_V2_BASE_URL || '',
     servicioKey = process.env.DASH_SERVICE_KEY || '',
     fetchFn,
@@ -188,21 +189,55 @@ export async function enviarPendientes(deps) {
 
     for (const f of filas) {
       const r = resultadosPorManifiesto.get(f.manifiesto);
-      if (r && r.estado === 'ok') {
-        await marcarConfirmado(f.manifiesto, {
-          enlacePublico: r.enlace_publico ?? null,
-          insId: r.ins_id ?? null,
-        }, { sbFetch });
-        confirmados.push(f.manifiesto);
-        detallesConfirmacion.push({
-          manifiesto: f.manifiesto,
-          ins_id: r.ins_id ?? null,
-          enlace_publico_generado: Boolean(r.enlace_publico_generado ?? r.enlace_publico),
-          ciclo_creado: r.ciclo_creado ?? null,
-          cambio_identidad: r.cambio_identidad ?? false,
-        });
+      const estadosCicloValidos = new Set(['ciclo_activo', 'ciclo_cerrado', 'generacion_diferida', 'viaje_finalizado']);
+      const contratoCompleto = r
+        && r.estado === 'ok'
+        && estadosCicloValidos.has(r.estado_ciclo)
+        && Object.prototype.hasOwnProperty.call(r, 'enlace_publico')
+        && Object.prototype.hasOwnProperty.call(r, 'ins_id')
+        && (
+          r.estado_ciclo !== 'ciclo_activo'
+          || (r.ins_id != null && typeof r.enlace_publico === 'string' && r.enlace_publico.length > 0)
+        )
+        && (
+          r.estado_ciclo !== 'ciclo_cerrado'
+          || r.enlace_publico === null
+        )
+        && (
+          !['generacion_diferida', 'viaje_finalizado'].includes(r.estado_ciclo)
+          || r.enlace_publico === null
+        );
+
+      if (contratoCompleto) {
+        try {
+          await marcarConfirmado(f.manifiesto, {
+            enlacePublico: r.enlace_publico,
+            insId: r.ins_id,
+          }, { sbFetch, sbFetchDetallado });
+          confirmados.push(f.manifiesto);
+          detallesConfirmacion.push({
+            manifiesto: f.manifiesto,
+            estado_ciclo: r.estado_ciclo,
+            ins_id: r.ins_id,
+            enlace_publico_generado: Boolean(r.enlace_publico_generado),
+            ciclo_creado: r.ciclo_creado ?? false,
+            cambio_identidad: r.cambio_identidad ?? false,
+          });
+        } catch (err) {
+          const detalle = `persistencia_confirmacion_fallida: ${err.message}`;
+          try {
+            await marcarFallido(f.manifiesto, {
+              error: detalle, intentosActuales: f.intentos, intentosMax,
+            }, { sbFetch });
+          } catch (errorPersistencia) {
+            // Permanece 'enviado'; la reconciliación existente lo recuperará.
+          }
+          fallidos.push({ manifiesto: f.manifiesto, error: detalle });
+        }
       } else {
-        const detalle = r?.detalle || resultadoHttp.error || 'Portal V2 no confirmó este manifiesto';
+        const detalle = r?.estado === 'ok'
+          ? 'contrato_respuesta_incompleto_o_inconsistente'
+          : (r?.detalle || resultadoHttp.error || 'Portal V2 no confirmó este manifiesto');
         await marcarFallido(f.manifiesto, {
           error: detalle, intentosActuales: f.intentos, intentosMax,
         }, { sbFetch });

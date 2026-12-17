@@ -148,7 +148,7 @@ test('enviarPendientes: lote con resultados mixtos marca cada manifiesto según 
   const fetchFn = async () => ({
     ok: true, status: 200,
     text: async () => JSON.stringify({ resultados: [
-      { manifiesto: 'A', estado: 'ok' },
+      { manifiesto: 'A', estado: 'ok', estado_ciclo: 'ciclo_cerrado', enlace_publico: null, ins_id: 77 },
       { manifiesto: 'B', estado: 'error', detalle: 'dato inválido' },
     ] }),
   });
@@ -175,7 +175,7 @@ test('enviarPendientes: persiste enlace_publico/ins_id del resultado de Portal V
   const fetchFn = async () => ({
     ok: true, status: 200,
     text: async () => JSON.stringify({ resultados: [
-      { manifiesto: 'A', estado: 'ok', enlace_publico: 'https://portal/tri/xyz', ins_id: 77 },
+      { manifiesto: 'A', estado: 'ok', estado_ciclo: 'ciclo_activo', enlace_publico: 'https://portal/tri/xyz', ins_id: 77 },
     ] }),
   });
 
@@ -192,7 +192,7 @@ test('enviarPendientes: reenvío del mismo lote confirmado ya no aparece (idempo
   const sbFetch = crearAlmacen({
     outbox: [{ manifiesto: 'A', estado_entrega: 'pendiente', proximo_intento_en: ahora, payload: { trip_number: 'A' }, intentos: 0 }],
   });
-  const fetchFn = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ resultados: [{ manifiesto: 'A', estado: 'ok' }] }) });
+  const fetchFn = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ resultados: [{ manifiesto: 'A', estado: 'ok', estado_ciclo: 'ciclo_cerrado', enlace_publico: null, ins_id: null }] }) });
 
   await enviarPendientes({ sbFetch, baseUrl: 'https://portal.example', servicioKey: 'secreto', fetchFn });
   _resetMutexParaTests();
@@ -260,4 +260,46 @@ test('reconciliar: no crea una segunda fila para un manifiesto que ya tiene outb
   await reconciliar({ cache, sbFetch, ...depsConsolidacion() });
 
   assert.equal(sbFetch._tablas.manifiesto_sync_outbox.length, 1);
+});
+
+
+test('enviarPendientes: un PATCH de confirmación fallido nunca agrega el manifiesto a confirmados', async () => {
+  _resetMutexParaTests();
+  const ahora = new Date().toISOString();
+  const sbFetch = crearAlmacen({
+    outbox: [{ manifiesto: 'A', estado_entrega: 'pendiente', proximo_intento_en: ahora, payload: { trip_number: 'A' }, intentos: 0 }],
+  });
+  const fetchFn = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({ resultados: [{
+      manifiesto: 'A', estado: 'ok', estado_ciclo: 'ciclo_cerrado', enlace_publico: null, ins_id: 42,
+    }] }),
+  });
+  const sbFetchDetallado = async () => ({
+    ok: false, status: 503, data: null, error: 'Supabase no disponible', tipo: 'servidor',
+  });
+  const r = await enviarPendientes({
+    sbFetch, sbFetchDetallado, baseUrl: 'https://portal.example',
+    servicioKey: 'secreto', fetchFn,
+  });
+  assert.deepEqual(r.confirmados, []);
+  assert.equal(r.fallidos[0].manifiesto, 'A');
+  assert.match(r.fallidos[0].error, /persistencia_confirmacion_fallida/);
+  assert.equal((await obtenerPorManifiesto('A', { sbFetch })).estado_entrega, 'fallido');
+});
+
+test('enviarPendientes: no confirma respuesta ok con contrato incompleto', async () => {
+  _resetMutexParaTests();
+  const ahora = new Date().toISOString();
+  const sbFetch = crearAlmacen({
+    outbox: [{ manifiesto: 'A', estado_entrega: 'pendiente', proximo_intento_en: ahora, payload: { trip_number: 'A' }, intentos: 0 }],
+  });
+  const fetchFn = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({ resultados: [{ manifiesto: 'A', estado: 'ok' }] }),
+  });
+  const r = await enviarPendientes({ sbFetch, baseUrl: 'https://portal.example', servicioKey: 'secreto', fetchFn });
+  assert.deepEqual(r.confirmados, []);
+  assert.equal(r.fallidos[0].error, 'contrato_respuesta_incompleto_o_inconsistente');
+  assert.equal((await obtenerPorManifiesto('A', { sbFetch })).estado_entrega, 'fallido');
 });

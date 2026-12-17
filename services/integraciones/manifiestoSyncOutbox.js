@@ -99,21 +99,46 @@ export async function marcarEnviado(manifiesto, loteId, { sbFetch }) {
  * segunda llamada a Portal V2. Ambos opcionales — un manifiesto
  * 'finalizado' confirmado nunca trae enlace_publico.
  */
-export async function marcarConfirmado(manifiesto, { enlacePublico = null, insId = null } = {}, { sbFetch }) {
+export async function marcarConfirmado(
+  manifiesto,
+  datos = {},
+  { sbFetch, sbFetchDetallado }
+) {
+  if (!Object.prototype.hasOwnProperty.call(datos, 'enlacePublico')
+      || !Object.prototype.hasOwnProperty.call(datos, 'insId')) {
+    throw new Error('Contrato incompleto: enlacePublico e insId deben ser explícitos.');
+  }
+
+  const { enlacePublico, insId } = datos;
   const ahora = new Date().toISOString();
-  await sbFetch(
-    `/manifiesto_sync_outbox?manifiesto=eq.${encodeURIComponent(manifiesto)}`,
-    'PATCH',
-    {
-      estado_entrega: 'confirmado',
-      confirmado_en: ahora,
-      ultimo_error: null,
-      enlace_publico: enlacePublico,
-      ins_id: insId,
-      actualizado_en: ahora,
-    },
-    { 'Prefer': 'return=minimal' }
-  );
+  const path = `/manifiesto_sync_outbox?manifiesto=eq.${encodeURIComponent(manifiesto)}`;
+  const body = {
+    estado_entrega: 'confirmado',
+    confirmado_en: ahora,
+    ultimo_error: null,
+    enlace_publico: enlacePublico,
+    ins_id: insId,
+    actualizado_en: ahora,
+  };
+  const headers = { 'Prefer': 'return=representation' };
+
+  if (typeof sbFetchDetallado === 'function') {
+    const respuesta = await sbFetchDetallado(path, 'PATCH', body, headers);
+    if (!respuesta?.ok) {
+      throw new Error(respuesta?.error || `No se pudo confirmar persistencia en Supabase (HTTP ${respuesta?.status ?? 'sin respuesta'}).`);
+    }
+    if (!Array.isArray(respuesta.data) || respuesta.data.length !== 1) {
+      throw new Error(`Persistencia no verificable: se esperaba exactamente 1 fila actualizada y se recibieron ${Array.isArray(respuesta.data) ? respuesta.data.length : 'datos inválidos'}.`);
+    }
+    return respuesta.data[0];
+  }
+
+  // Compatibilidad con consumidores/tests que inyectan sbFetch tradicional.
+  const filas = await sbFetch(path, 'PATCH', body, headers);
+  if (!Array.isArray(filas) || filas.length !== 1) {
+    throw new Error(`Persistencia no verificable: se esperaba exactamente 1 fila actualizada y se recibieron ${Array.isArray(filas) ? filas.length : 'datos inválidos'}.`);
+  }
+  return filas[0];
 }
 
 /**

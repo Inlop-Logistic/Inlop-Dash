@@ -6824,7 +6824,7 @@ async function tickEncolarManifiestos(origen) {
 
 async function tickEnviarManifiestos(origen) {
   try {
-    const r = await enviarPendientes({ sbFetch });
+    const r = await enviarPendientes({ sbFetch, sbFetchDetallado });
     if (!r.ok && r.motivo === 'tick_en_curso') return;
     if (r.enviados) {
       const errores = r.fallidos.slice(0, 3)

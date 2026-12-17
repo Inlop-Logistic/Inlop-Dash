@@ -153,7 +153,7 @@ test('listarListasParaEnvio: solo pendiente/fallido con backoff ya vencido', asy
 
 test('marcarConfirmado: pone estado_entrega=confirmado y limpia ultimo_error', async () => {
   const sbFetch = crearAlmacenOutbox([{ manifiesto: 'A', estado_entrega: 'enviado', ultimo_error: 'algo' }]);
-  await marcarConfirmado('A', {}, { sbFetch });
+  await marcarConfirmado('A', { enlacePublico: null, insId: null }, { sbFetch });
   const fila = await obtenerPorManifiesto('A', { sbFetch });
   assert.equal(fila.estado_entrega, 'confirmado');
   assert.equal(fila.ultimo_error, null);
@@ -169,7 +169,7 @@ test('marcarConfirmado: persiste enlace_publico e ins_id cuando Portal V2 los de
 
 test('marcarConfirmado: enlace_publico/ins_id quedan en null para un manifiesto finalizado (sin enlace)', async () => {
   const sbFetch = crearAlmacenOutbox([{ manifiesto: 'B', estado_entrega: 'enviado' }]);
-  await marcarConfirmado('B', {}, { sbFetch });
+  await marcarConfirmado('B', { enlacePublico: null, insId: null }, { sbFetch });
   const fila = await obtenerPorManifiesto('B', { sbFetch });
   assert.equal(fila.enlace_publico, null);
   assert.equal(fila.ins_id, null);
@@ -222,4 +222,36 @@ test('reabrirParaReintento: vuelve la fila a pendiente con proximo_intento_en in
   const fila = await obtenerPorManifiesto('A', { sbFetch });
   assert.equal(fila.estado_entrega, 'pendiente');
   assert.ok(new Date(fila.proximo_intento_en).getTime() <= Date.now());
+});
+
+
+// ── Persistencia verificable de marcarConfirmado ────────────────────────────
+
+test('marcarConfirmado: no confirma si Supabase devuelve error detallado', async () => {
+  const sbFetchDetallado = async () => ({
+    ok: false, status: 500, data: null, error: 'fallo simulado', tipo: 'servidor',
+  });
+  await assert.rejects(
+    marcarConfirmado('A', { enlacePublico: null, insId: 7 }, { sbFetch: async () => [], sbFetchDetallado }),
+    /fallo simulado/
+  );
+});
+
+test('marcarConfirmado: exige exactamente una fila persistida', async () => {
+  const sbFetchDetallado = async () => ({ ok: true, status: 200, data: [], error: null, tipo: 'ninguno' });
+  await assert.rejects(
+    marcarConfirmado('A', { enlacePublico: null, insId: 7 }, { sbFetch: async () => [], sbFetchDetallado }),
+    /exactamente 1 fila/
+  );
+});
+
+test('marcarConfirmado: acepta una fila representada por Supabase', async () => {
+  let llamada;
+  const sbFetchDetallado = async (...args) => {
+    llamada = args;
+    return { ok: true, status: 200, data: [{ manifiesto: 'A', estado_entrega: 'confirmado' }], error: null, tipo: 'ninguno' };
+  };
+  const fila = await marcarConfirmado('A', { enlacePublico: null, insId: 7 }, { sbFetch: async () => [], sbFetchDetallado });
+  assert.equal(fila.estado_entrega, 'confirmado');
+  assert.equal(llamada[3].Prefer, 'return=representation');
 });
