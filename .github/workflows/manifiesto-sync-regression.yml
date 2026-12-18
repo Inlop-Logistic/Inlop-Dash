@@ -1,0 +1,39 @@
+name: Manifiesto Sync Regression Tests
+
+on:
+  push:
+    branches:
+      - fix/sync-outbox-confirmacion-segura
+    paths:
+      - 'index.js'
+      - 'services/integraciones/manifiestoSyncEmisor.js'
+      - 'services/integraciones/manifiestoSyncEmisor.test.js'
+      - 'services/integraciones/manifiestoSyncOutbox.js'
+      - 'services/integraciones/manifiestoSyncOutbox.test.js'
+      - 'package.json'
+      - '.github/workflows/manifiesto-sync-regression.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression-tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.19.0'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run manifest sync regression tests
+        run: |
+          node --test services/integraciones/manifiestoSyncOutbox.test.js
+          node --test services/integraciones/manifiestoSyncEmisor.test.js
