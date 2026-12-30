@@ -33,6 +33,7 @@ function crearAlmacen({ outbox = [], cumplidos = [], solicitudes = [], empresas 
     if (condicion.startsWith('eq.')) return String(valor) === decodeURIComponent(condicion.slice(3));
     if (condicion.startsWith('gte.')) return valor != null && new Date(valor).getTime() >= new Date(decodeURIComponent(condicion.slice(4))).getTime();
     if (condicion.startsWith('lte.')) return valor != null && new Date(valor).getTime() <= new Date(decodeURIComponent(condicion.slice(4))).getTime();
+    if (condicion.startsWith('gt.')) return valor != null && String(valor) > decodeURIComponent(condicion.slice(3));
     if (condicion.startsWith('in.(') && condicion.endsWith(')')) {
       return condicion.slice(4, -1).split(',').map(decodeURIComponent).includes(String(valor));
     }
@@ -347,6 +348,139 @@ test('encolarCandidatos: pagina /cumplidos sin perder candidatos cuando hay más
     [...r.encolados].sort(),
     ['FIN0', 'FIN1', 'FIN2', 'FIN3', 'FIN4']
   );
+});
+
+test('encolarCandidatos: la paginación de finalizados usa cursor por id (keyset), nunca "offset"', async () => {
+  _resetMutexParaTests();
+  const fechaReciente = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const cumplidos = [];
+  for (let i = 0; i < 5; i++) {
+    cumplidos.push({ id: `FIN${i}`, placa: 'XYZ', fecha_finalizacion: fechaReciente });
+  }
+  const cache = { viajes: { data: [] } };
+  const sbFetch = crearAlmacen({ cumplidos });
+
+  const urlsVistas = [];
+  const sbFetchEspia = async (qs, method = 'GET', body, headers) => {
+    if (qs.startsWith('/cumplidos') && method === 'GET') urlsVistas.push(qs);
+    return sbFetch(qs, method, body, headers);
+  };
+
+  await encolarCandidatos({ cache, sbFetch: sbFetchEspia, tamanoPaginaCandidatos: 2, ...depsConsolidacion() });
+
+  // Las llamadas de listarCandidatos (finalizados) deben traer `id=gt.…`
+  // como cursor a partir de la segunda página, y NUNCA `offset=`.
+  // OJO: se filtra por el FILTRO `fecha_finalizacion=gte.`, no solo por la
+  // palabra "fecha_finalizacion" — esa columna también aparece dentro del
+  // `select=` de la consulta batch de prefetchConsolidacion (que NO es una
+  // página de este listado) y un filtro más laxo la confundiría con una.
+  const llamadasFinalizados = urlsVistas.filter(u => u.includes('fecha_finalizacion=gte.'));
+  assert.ok(llamadasFinalizados.length >= 2, 'debieron hacerse varias páginas con tamanoPagina=2 y 5 filas');
+  for (const url of llamadasFinalizados) {
+    assert.ok(!url.includes('offset='), `no debe usarse offset en la paginación de finalizados: ${url}`);
+  }
+  assert.ok(llamadasFinalizados.slice(1).every(u => u.includes('id=gt.')), 'cada página después de la primera debe traer un cursor id=gt.…');
+});
+
+test('encolarCandidatos: la paginación keyset NO pierde candidatos aunque una fila ya leída deje de calificar entre páginas (offset sí los habría perdido)', async () => {
+  _resetMutexParaTests();
+  const fechaReciente = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const fechaVieja = new Date(Date.now() - 1000 * 60 * 60 * 24 * 365).toISOString(); // 1 año atrás, fuera de la ventana
+  const cumplidos = [];
+  for (let i = 0; i < 5; i++) {
+    cumplidos.push({ id: `FIN${i}`, placa: 'XYZ', fecha_finalizacion: fechaReciente });
+  }
+  const cache = { viajes: { data: [] } };
+  const base = crearAlmacen({ cumplidos });
+
+  // Simula: justo después de leer la PRIMERA página (que trae FIN0 y FIN1),
+  // FIN0 deja de calificar para la ventana (p. ej. un proceso externo
+  // corrigió su fecha_finalizacion). Con offset/limit, la fila que antes
+  // estaba en la posición 2 (FIN2) pasaría a ocupar la posición 1 —dentro
+  // del rango [0,2) ya "consumido" por la página 1— y se perdería para
+  // siempre. Con cursor por id, esto no puede pasar: la página siguiente
+  // sigue pidiendo "id > FIN1", sin importar qué le pasó a FIN0.
+  let primeraLlamadaFinalizados = true;
+  const sbFetchConMutacion = async (qs, method = 'GET', body, headers) => {
+    const resultado = await base(qs, method, body, headers);
+    if (primeraLlamadaFinalizados && qs.startsWith('/cumplidos') && method === 'GET' && qs.includes('fecha_finalizacion')) {
+      primeraLlamadaFinalizados = false;
+      const fila = base._tablas.cumplidos.find(f => f.id === 'FIN0');
+      if (fila) fila.fecha_finalizacion = fechaVieja;
+    }
+    return resultado;
+  };
+
+  const r = await encolarCandidatos({
+    cache, sbFetch: sbFetchConMutacion, tamanoPaginaCandidatos: 2, ...depsConsolidacion(),
+  });
+
+  // FIN0 ya había sido leído en la página 1 (antes de la mutación) y se
+  // mantiene como candidato de este tick — correcto, no se re-evalúa
+  // retroactivamente. Lo que importa es que NINGÚN candidato posterior se
+  // pierda: con offset/limit, la desaparición de FIN0 del filtro habría
+  // corrido a FIN2 a la posición 1 (dentro del rango [0,2) ya consumido
+  // por la página 1) y se habría salteado para siempre. Con cursor por
+  // id, la página 2 sigue pidiendo "id > FIN1" sin importar qué pasó con
+  // FIN0 — FIN2 se lee igual.
+  assert.deepEqual(
+    [...r.encolados].sort(),
+    ['FIN0', 'FIN1', 'FIN2', 'FIN3', 'FIN4']
+  );
+});
+
+test('encolarCandidatos: (limitación documentada de keyset) una fila que empieza a calificar DESPUÉS de que el cursor ya avanzó más allá de su id no se recoge en esta corrida — el siguiente ciclo periódico sí la recupera', async () => {
+  _resetMutexParaTests();
+  const fechaReciente = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const fechaVieja = new Date(Date.now() - 1000 * 60 * 60 * 24 * 365).toISOString(); // fuera de la ventana
+
+  // D0 y D2 califican desde el inicio; D1 (id intermedio) NO califica
+  // todavía — la página 1 (limit=2) la salta por completo y el cursor
+  // queda en D2 (el id mayor de los dos que SÍ calificaron), no en D1.
+  const cumplidos = [
+    { id: 'D0', placa: 'X', fecha_finalizacion: fechaReciente },
+    { id: 'D1', placa: 'X', fecha_finalizacion: fechaVieja },
+    { id: 'D2', placa: 'X', fecha_finalizacion: fechaReciente },
+  ];
+  const cache = { viajes: { data: [] } };
+  const base = crearAlmacen({ cumplidos });
+
+  // Justo después de leer la página 1 (que ya dejó el cursor en D2, sin
+  // haber "visto" a D1 porque entonces no calificaba), D1 empieza a
+  // calificar. Como "D1" < "D2" (el cursor ya pasó de largo), ninguna
+  // página siguiente (id > D2) puede volver a encontrarlo en ESTA corrida.
+  let primeraLlamadaFinalizados = true;
+  const sbFetchConMutacion = async (qs, method = 'GET', body, headers) => {
+    const resultado = await base(qs, method, body, headers);
+    if (primeraLlamadaFinalizados && qs.startsWith('/cumplidos') && method === 'GET' && qs.includes('fecha_finalizacion=gte.')) {
+      primeraLlamadaFinalizados = false;
+      const fila = base._tablas.cumplidos.find(f => f.id === 'D1');
+      if (fila) fila.fecha_finalizacion = fechaReciente; // ahora sí calificaría
+    }
+    return resultado;
+  };
+
+  const r1 = await encolarCandidatos({
+    cache, sbFetch: sbFetchConMutacion, tamanoPaginaCandidatos: 2, ...depsConsolidacion(),
+  });
+
+  // D1 queda fuera de ESTA corrida — es la limitación documentada, no un
+  // bug: su id ya había quedado detrás del cursor cuando empezó a
+  // calificar.
+  assert.deepEqual([...r1.encolados].sort(), ['D0', 'D2']);
+
+  // Siguiente ciclo periódico: listarCandidatos() se vuelve a llamar con
+  // el cursor reiniciado en null (así corre cada vez — ver
+  // tickEncolarManifiestos en index.js). D1 ya calificaba para cuando
+  // arranca este segundo ciclo, así que ahora sí se recoge, sin ningún
+  // tratamiento especial.
+  _resetMutexParaTests();
+  const r2 = await encolarCandidatos({
+    cache, sbFetch: base, tamanoPaginaCandidatos: 2, ...depsConsolidacion(),
+  });
+
+  assert.deepEqual(r2.encolados, ['D1'], 'D1 debe recuperarse en el siguiente ciclo, dentro de la misma ventana');
+  assert.deepEqual([...r2.sinCambios].sort(), ['D0', 'D2'], 'D0 y D2 ya estaban sincronizados, sin cambios');
 });
 
 // ── Resiliencia ante error de Supabase — un error HTTP (sbFetch → null) en

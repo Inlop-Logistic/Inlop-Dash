@@ -413,4 +413,43 @@ describe('prefetchConsolidacion', () => {
       /Supabase devolvió error al consultar empresas_cliente/,
     );
   });
+
+  // ── Riesgo documentado: unicidad de controlt_trip_number NO garantizada ──
+  // No hay restricción UNIQUE conocida sobre solicitudes.controlt_trip_number
+  // (ver nota extensa en prefetchConsolidacion). Esta prueba NO verifica que
+  // el prefetch "elija la solicitud correcta" — eso es indefinido tanto
+  // antes como después de este cambio — sino que deja fijado, como
+  // documentación ejecutable, cuál es el criterio determinista que SÍ usa
+  // la función hoy (primera fila del arreglo que devuelve sbFetch), para
+  // que cualquier cambio futuro a ese criterio sea una decisión explícita
+  // y no un efecto colateral silencioso.
+  it('con más de una solicitud para el mismo controlt_trip_number, conserva la PRIMERA del arreglo devuelto por sbFetch (documentado, no es una garantía de "la correcta")', async () => {
+    const sbFetch = makeSbFetchBatch({
+      cumplidos: [],
+      solicitudes: [
+        { id: 'sol-vieja', codigo_solicitud: 'SOL-OLD', estado: 'cancelado', empresa_cliente_id: 'emp-1', controlt_trip_number: 'IN018108' },
+        { id: 'sol-nueva', codigo_solicitud: 'SOL-NEW', estado: 'confirmado', empresa_cliente_id: 'emp-2', controlt_trip_number: 'IN018108' },
+      ],
+      empresas: [],
+    });
+
+    const prefetch = await prefetchConsolidacion(['IN018108'], { sbFetch });
+
+    assert.equal(prefetch.solicitudPorTripNumber.get('IN018108').codigo_solicitud, 'SOL-OLD');
+    assert.equal(prefetch.solicitudPorTripNumber.size, 1, 'debe quedarse con una sola fila, nunca mezclar ambas');
+  });
+
+  it('con una sola solicitud por trip_number (caso esperado/normal), el resultado es inequívoco', async () => {
+    const sbFetch = makeSbFetchBatch({
+      cumplidos: [],
+      solicitudes: [
+        { id: 'sol-1', codigo_solicitud: 'SOL-001', estado: 'confirmado', empresa_cliente_id: 'emp-1', controlt_trip_number: 'IN018108' },
+      ],
+      empresas: [],
+    });
+
+    const prefetch = await prefetchConsolidacion(['IN018108'], { sbFetch });
+
+    assert.equal(prefetch.solicitudPorTripNumber.get('IN018108').codigo_solicitud, 'SOL-001');
+  });
 });

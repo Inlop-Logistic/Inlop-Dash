@@ -74,16 +74,49 @@ async function listarCandidatos({ cache, sbFetch, lookbackHoras, tamanoPagina = 
 
   const corteIso = new Date(Date.now() - lookbackHoras * 60 * 60 * 1000).toISOString();
 
-  // Paginado por `id` (orden estable) para no perder candidatos si la
-  // ventana supera una sola página — antes esta consulta no tenía
-  // limit/offset, así que dependía por completo del límite por defecto de
-  // PostgREST.
+  // Paginación KEYSET (cursor por `id`, orden estable ascendente) — NO
+  // offset/limit. offset/limit vuelve a calcular "posición N" sobre el
+  // resultado filtrado completo en cada página; si una fila que ya se
+  // devolvió deja de calificar (o aparece una nueva) entre una página y la
+  // siguiente, las filas restantes se corren de posición y alguna puede
+  // saltarse para siempre sin que nada lo note — un riesgo real acá,
+  // porque esta consulta corre cada 60s sobre una tabla que cambia todo el
+  // tiempo (fecha_finalizacion se actualiza en vivo). El cursor por id no
+  // depende de la posición: cada página pide "lo que sigue después del
+  // último id ya visto", así que un cambio en filas YA leídas no afecta a
+  // las que faltan por leer.
+  //
+  // Requiere que `id` sea estable una vez asignado y que el orden total
+  // por id no tenga ambigüedad — ya asumido en todo el backend:
+  // `cumplidos.id` es la PK (= trip_number/codigo_controlt, ver nota de
+  // arquitectura en inspeccionConsolidada.js), usada como clave única en
+  // cada `id=eq.…` y `id=in.(…)` existente.
+  //
+  // ── LIMITACIÓN CONOCIDA de keyset (documentada, no resuelta aquí) ──────
+  // El cursor solo avanza hacia adelante y nunca vuelve a mirar un `id`
+  // que ya quedó detrás de él. Si una fila con `id` MENOR O IGUAL al
+  // cursor empieza a cumplir `fecha_finalizacion gte.<corte>` DESPUÉS de
+  // que el cursor ya avanzó más allá de su posición (p. ej.: la página
+  // que la contenía se saltó esa fila porque en ese momento todavía no
+  // calificaba, y otras filas con `id` mayor sí calificaban y movieron el
+  // cursor por delante de ella), esa fila NO se recoge en esta corrida de
+  // listarCandidatos(). No es un error ni una pérdida permanente: esta
+  // función se llama en cada tick (ver tickEncolarManifiestos/
+  // tickReconciliarManifiestos en index.js) con un cursor que arranca en
+  // `null` cada vez — la fila vuelve a ser candidata, sin ningún tratamiento
+  // especial, en el siguiente ciclo periódico, mientras su
+  // `fecha_finalizacion` siga dentro de la ventana (`lookbackHoras`) de
+  // ESE ciclo. offset/limit no evita este caso — tiene el suyo propio, ya
+  // documentado arriba (filas que SÍ se saltean para siempre, no solo
+  // hasta el próximo ciclo) — así que no se introduce aquí para "arreglar"
+  // esto.
   const finalizados = [];
-  let offset = 0;
+  let cursorId = null;
   for (;;) {
+    const filtroCursor = cursorId !== null ? `&id=gt.${encodeURIComponent(cursorId)}` : '';
     const pagina = await sbFetch(
       `/cumplidos?fecha_finalizacion=gte.${encodeURIComponent(corteIso)}&select=id` +
-      `&order=id.asc&limit=${tamanoPagina}&offset=${offset}`
+      `&order=id.asc&limit=${tamanoPagina}${filtroCursor}`
     );
     // `null` = error HTTP de Supabase (ver sbFetch en index.js), nunca "0
     // filas" (eso es `[]`). Tratarlo como página vacía cortaría la
@@ -93,13 +126,14 @@ async function listarCandidatos({ cache, sbFetch, lookbackHoras, tamanoPagina = 
     if (pagina === null) {
       throw new Error(
         `listarCandidatos: Supabase devolvió error al paginar /cumplidos (finalizados) ` +
-        `en offset=${offset} — ver log de Supabase arriba para el detalle`
+        `con cursor id>${cursorId ?? '(inicio)'} — ver log de Supabase arriba para el detalle`
       );
     }
     const filas = pagina;
+    if (filas.length === 0) break;
     finalizados.push(...filas.map(r => String(r.id)).filter(Boolean));
+    cursorId = filas[filas.length - 1].id;
     if (filas.length < tamanoPagina) break;
-    offset += tamanoPagina;
   }
 
   return Array.from(new Set([...activos, ...finalizados]));

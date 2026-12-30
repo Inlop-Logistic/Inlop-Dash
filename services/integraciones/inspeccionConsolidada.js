@@ -316,10 +316,47 @@ export async function prefetchConsolidacion(manifiestos, { sbFetch, tamanoLote =
         `para un lote de ${lote.length} manifiesto(s) — ver log de Supabase arriba para el detalle`
       );
     }
+    // ── RIESGO DOCUMENTADO — unicidad de controlt_trip_number NO confirmada ──
+    // `solicitudes.controlt_trip_number` NO tiene una restricción UNIQUE
+    // conocida: no aparece como tal en ninguna migración de este repo
+    // (la tabla `solicitudes` ni siquiera tiene su CREATE TABLE en
+    // supabase/migrations/ — se creó antes de esa carpeta o fuera de git) y
+    // docs/integraciones/controlt/ARQUITECTURA_DATOS_VIAJE.md §5 describe la
+    // relación 1:1 solicitud↔viaje como un MODELO PROPUESTO a futuro, no
+    // como el estado actual; el esquema vigente la documenta como
+    // "TEXT NULL | Referencia opcional a ControlT", sin mención de
+    // unicidad. El propio index.js ya maneja resultados de
+    // `controlt_trip_number=in.(...)` sin asumir una sola fila por
+    // trip_number (ver syncSolicitudes, líneas ~2886-2899 y ~4436-4446).
+    //
+    // Por eso, si alguna vez hay más de una solicitud con el mismo
+    // controlt_trip_number, NO se cambia aquí qué criterio de negocio
+    // decide cuál es "la" solicitud correcta — eso es una decisión de
+    // producto fuera de alcance de esta función. Se preserva la MISMA
+    // semántica que ya tenía la consulta individual reemplazada
+    // (`...&limit=1`, sin `ORDER BY`): quedarse con la primera fila que
+    // Postgrest devuelva para ese filtro, sea cual sea ese orden.
+    //
+    // Riesgo real que esto NO resuelve: Postgrest/Postgres no garantiza
+    // que el orden de filas para un filtro `eq.` de una sola clave sea el
+    // mismo que el orden relativo de esas mismas filas dentro de un
+    // filtro `in.(...)` con muchas claves a la vez (el plan de consulta
+    // puede ser distinto). Es decir: si existieran duplicados, el GET
+    // individual (sin prefetch) y este prefetch en lote PODRÍAN escoger
+    // filas distintas para el mismo trip_number — no porque este cambio
+    // haya alterado el criterio, sino porque el criterio original (ningún
+    // ORDER BY) nunca fue determinista para empezar. Mitigación posible,
+    // NO aplicada en esta fase por tocar selección funcional: agregar un
+    // `ORDER BY` explícito y estable (p. ej. por `id`) a AMBAS consultas
+    // (esta y la individual en obtenerInspeccionConsolidada), lo que haría
+    // el comportamiento consistente entre ambos caminos — pero sigue sin
+    // definir cuál solicitud es la "correcta" de negocio cuando hay más de
+    // una; esa definición requiere una decisión de producto explícita.
     for (const fila of filas) {
       // Una solicitud por trip_number — misma semántica que el limit=1 de
       // la consulta individual: si hubiera más de una, se conserva la
-      // primera encontrada.
+      // primera encontrada (ver nota de riesgo arriba: ese "primera" no
+      // está garantizado que coincida con el de la consulta individual).
       const clave = String(fila.controlt_trip_number);
       if (!solicitudPorTripNumber.has(clave)) solicitudPorTripNumber.set(clave, fila);
     }
