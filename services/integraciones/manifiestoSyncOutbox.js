@@ -13,8 +13,10 @@
  * de tripService aquí.
  */
 import crypto from 'node:crypto';
+import { chunk } from './lotes.js';
 
 const TABLA = 'manifiesto_sync_outbox';
+const LOTE_IN_DEFAULT = 150;
 
 /**
  * Huella estable del payload — ordena las claves recursivamente antes de
@@ -43,6 +45,49 @@ export async function obtenerPorManifiesto(manifiesto, { sbFetch }) {
     `/manifiesto_sync_outbox?manifiesto=eq.${encodeURIComponent(manifiesto)}&limit=1`
   );
   return filas?.[0] || null;
+}
+
+/**
+ * Versión batch de obtenerPorManifiesto(): una sola consulta `in.(...)` por
+ * lote de hasta `tamanoLote` manifiestos, en vez de una consulta por
+ * manifiesto. Pensada para encolarCandidatos() (manifiestoSyncEmisor.js),
+ * que necesita saber si CADA candidato ya tiene fila en el outbox (y con
+ * qué payload_hash) antes de decidir si reencola — sin pagar una consulta
+ * por candidato. No cambia en nada la semántica de obtenerPorManifiesto
+ * (que sigue existiendo tal cual, para quien solo necesite consultar uno).
+ *
+ * @returns {Promise<Map<string, object>>} manifiesto → fila existente.
+ *   Un manifiesto sin fila en el outbox simplemente no aparece en el mapa
+ *   (equivalente a que obtenerPorManifiesto() devuelva null para ese caso).
+ */
+export async function obtenerMuchosPorManifiesto(manifiestos, { sbFetch, tamanoLote = LOTE_IN_DEFAULT } = {}) {
+  const unicos = Array.from(new Set((manifiestos || []).map(String).filter(Boolean)));
+  const resultado = new Map();
+
+  for (const lote of chunk(unicos, tamanoLote)) {
+    const listaIn = lote.map(encodeURIComponent).join(',');
+    const filas = await sbFetch(`/manifiesto_sync_outbox?manifiesto=in.(${listaIn})`);
+    // El sbFetch global (index.js) devuelve `null` SOLO cuando Supabase
+    // respondió con error HTTP (status no-ok) — una consulta exitosa sin
+    // filas devuelve `[]`, nunca `null`. Tratar `null` como "sin filas"
+    // haría que un error transitorio de Supabase se interprete como "este
+    // lote entero de hasta `tamanoLote` manifiestos no tiene fila en el
+    // outbox", lo que dispararía un reencolado innecesario para todos
+    // ellos. Se propaga como excepción — el llamador (encolarCandidatos)
+    // ya tiene su propio catch de nivel de tick; la próxima corrida (60s
+    // después) reintenta con datos frescos.
+    if (filas === null) {
+      throw new Error(
+        `obtenerMuchosPorManifiesto: Supabase devolvió error al consultar manifiesto_sync_outbox ` +
+        `para un lote de ${lote.length} manifiesto(s) — ver log de Supabase arriba para el detalle`
+      );
+    }
+    for (const fila of filas) {
+      resultado.set(String(fila.manifiesto), fila);
+    }
+  }
+
+  return resultado;
 }
 
 /**

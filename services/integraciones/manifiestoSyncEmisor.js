@@ -24,11 +24,11 @@
  * un solo proceso Node a la vez, asunción ya existente en el resto del
  * backend.
  */
-import { obtenerInspeccionConsolidada } from './inspeccionConsolidada.js';
+import { obtenerInspeccionConsolidada, prefetchConsolidacion } from './inspeccionConsolidada.js';
 import { enviarLoteManifiestos } from './portalV2Client.js';
 import {
   calcularHashPayload,
-  obtenerPorManifiesto,
+  obtenerMuchosPorManifiesto,
   encolarPendiente,
   listarListasParaEnvio,
   marcarEnviado,
@@ -43,6 +43,12 @@ const LOOKBACK_RECONCILIACION_HORAS_DEFAULT = 24 * 7; // 7 días
 const LOTE_TAMANO_DEFAULT = 20;
 const INTENTOS_MAX_DEFAULT = 20;
 const ESTANCADO_UMBRAL_MS_DEFAULT = 10 * 60 * 1000;
+// Tamaño de página para recorrer /cumplidos (finalizados) sin perder
+// candidatos si la ventana llega a superar el límite por defecto de
+// PostgREST — antes la consulta no tenía limit/offset, así que si algún
+// día la ventana devolvía más filas que ese límite, las de más allá se
+// perdían en silencio. Ahora se pagina hasta agotar la ventana completa.
+const TAMANO_PAGINA_CANDIDATOS_DEFAULT = 1000;
 
 let encolarEnCurso = false;
 let envioEnCurso = false;
@@ -61,16 +67,40 @@ export function _resetMutexParaTests() {
  * configurable — una vez finalizado, un viaje desaparece de cache.viajes.data,
  * así que solo cumplidos puede dar esa lista).
  */
-async function listarCandidatos({ cache, sbFetch, lookbackHoras }) {
+async function listarCandidatos({ cache, sbFetch, lookbackHoras, tamanoPagina = TAMANO_PAGINA_CANDIDATOS_DEFAULT }) {
   const activos = (cache?.viajes?.data || [])
     .map(v => String(v.trip_number))
     .filter(Boolean);
 
   const corteIso = new Date(Date.now() - lookbackHoras * 60 * 60 * 1000).toISOString();
-  const finalizadosRows = await sbFetch(
-    `/cumplidos?fecha_finalizacion=gte.${encodeURIComponent(corteIso)}&select=id`
-  );
-  const finalizados = (finalizadosRows || []).map(r => String(r.id)).filter(Boolean);
+
+  // Paginado por `id` (orden estable) para no perder candidatos si la
+  // ventana supera una sola página — antes esta consulta no tenía
+  // limit/offset, así que dependía por completo del límite por defecto de
+  // PostgREST.
+  const finalizados = [];
+  let offset = 0;
+  for (;;) {
+    const pagina = await sbFetch(
+      `/cumplidos?fecha_finalizacion=gte.${encodeURIComponent(corteIso)}&select=id` +
+      `&order=id.asc&limit=${tamanoPagina}&offset=${offset}`
+    );
+    // `null` = error HTTP de Supabase (ver sbFetch en index.js), nunca "0
+    // filas" (eso es `[]`). Tratarlo como página vacía cortaría la
+    // paginación de inmediato y haría desaparecer, en silencio, todos los
+    // finalizados de páginas siguientes que sí existen — se propaga como
+    // excepción en su lugar.
+    if (pagina === null) {
+      throw new Error(
+        `listarCandidatos: Supabase devolvió error al paginar /cumplidos (finalizados) ` +
+        `en offset=${offset} — ver log de Supabase arriba para el detalle`
+      );
+    }
+    const filas = pagina;
+    finalizados.push(...filas.map(r => String(r.id)).filter(Boolean));
+    if (filas.length < tamanoPagina) break;
+    offset += tamanoPagina;
+  }
 
   return Array.from(new Set([...activos, ...finalizados]));
 }
@@ -88,24 +118,44 @@ async function listarCandidatos({ cache, sbFetch, lookbackHoras }) {
 export async function encolarCandidatos(deps) {
   const { cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono } = deps;
   const lookbackHoras = Number(deps.lookbackFinalizadosHoras) || LOOKBACK_FINALIZADOS_HORAS_DEFAULT;
+  const tamanoPaginaCandidatos = Number(deps.tamanoPaginaCandidatos) || TAMANO_PAGINA_CANDIDATOS_DEFAULT;
+  const tamanoLoteIn = deps.tamanoLoteIn; // undefined → cada módulo usa su propio default
 
   if (encolarEnCurso) return { ok: false, motivo: 'tick_en_curso' };
   encolarEnCurso = true;
   try {
-    const candidatos = await listarCandidatos({ cache, sbFetch, lookbackHoras });
+    const candidatos = await listarCandidatos({
+      cache, sbFetch, lookbackHoras, tamanoPagina: tamanoPaginaCandidatos,
+    });
     const encolados = [];
     const sinCambios = [];
     const errores = [];
 
+    // ── Batch (fase 1, auditoría consumo Supabase) ──────────────────────
+    // Antes: hasta 4 consultas individuales por candidato (cumplidos,
+    // solicitudes, empresas_cliente dentro de obtenerInspeccionConsolidada
+    // + el lookup del outbox) — repetidas en cada tick de 60s, incluso para
+    // candidatos sin cambios. Ahora: una consulta por LOTE (no por
+    // candidato) para cada una de esas 4 tablas, vía prefetchConsolidacion()
+    // + obtenerMuchosPorManifiesto(). Esto NO salta la consolidación de
+    // ningún candidato — getTripDetail() (SOAP) y el cálculo de hash siguen
+    // corriendo para TODOS, igual que antes; solo deja de repetir, una vez
+    // por candidato, las mismas 4 consultas de solo lectura cuyo resultado
+    // ya se puede traer en lote.
+    const [prefetch, outboxPorManifiesto] = await Promise.all([
+      prefetchConsolidacion(candidatos, { sbFetch, tamanoLote: tamanoLoteIn }),
+      obtenerMuchosPorManifiesto(candidatos, { sbFetch, tamanoLote: tamanoLoteIn }),
+    ]);
+
     for (const manifiesto of candidatos) {
       try {
         const consolidado = await obtenerInspeccionConsolidada(manifiesto, {
-          cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono,
+          cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono, prefetch,
         });
         if (!consolidado.encontrado) continue; // desapareció entre el listado y la consolidación
 
         const hash = calcularHashPayload(consolidado);
-        const existente = await obtenerPorManifiesto(manifiesto, { sbFetch });
+        const existente = outboxPorManifiesto.get(String(manifiesto)) || null;
 
         if (existente && existente.payload_hash === hash) {
           sinCambios.push(manifiesto);

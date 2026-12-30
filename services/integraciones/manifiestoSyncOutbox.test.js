@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import {
   calcularHashPayload,
   obtenerPorManifiesto,
+  obtenerMuchosPorManifiesto,
   encolarPendiente,
   listarListasParaEnvio,
   marcarEnviado,
@@ -41,9 +42,13 @@ function crearAlmacenOutbox(filasIniciales = []) {
     return true;
   }
 
+  let llamadasGet = 0;
+
   async function sbFetch(qs, method = 'GET', body = null, extraHeaders = null) {
     const [, query] = qs.split('?');
     const filtros = parseFiltros(query);
+
+    if (method === 'GET') llamadasGet += 1;
 
     if (method === 'POST') {
       const esUpsert = extraHeaders?.Prefer?.includes('merge-duplicates');
@@ -82,6 +87,7 @@ function crearAlmacenOutbox(filasIniciales = []) {
   }
 
   sbFetch._filas = () => filas;
+  sbFetch._llamadasGet = () => llamadasGet;
   return sbFetch;
 }
 
@@ -130,6 +136,71 @@ test('encolarPendiente: resetea estado_entrega e intentos aunque la fila anterio
   const fila = await obtenerPorManifiesto('IN018108', { sbFetch });
   assert.equal(fila.estado_entrega, 'pendiente');
   assert.equal(fila.intentos, 0);
+});
+
+// ── obtenerMuchosPorManifiesto (batch) ──────────────────────────────────────
+
+test('obtenerMuchosPorManifiesto: devuelve un mapa con la misma fila que obtenerPorManifiesto para cada uno', async () => {
+  const sbFetch = crearAlmacenOutbox([
+    { manifiesto: 'A', estado_entrega: 'pendiente', payload_hash: 'hash-a' },
+    { manifiesto: 'B', estado_entrega: 'confirmado', payload_hash: 'hash-b' },
+    { manifiesto: 'C', estado_entrega: 'fallido', payload_hash: 'hash-c' },
+  ]);
+
+  const mapa = await obtenerMuchosPorManifiesto(['A', 'B', 'C'], { sbFetch });
+
+  for (const m of ['A', 'B', 'C']) {
+    const individual = await obtenerPorManifiesto(m, { sbFetch });
+    assert.deepEqual(mapa.get(m), individual);
+  }
+});
+
+test('obtenerMuchosPorManifiesto: un manifiesto sin fila en el outbox simplemente no aparece en el mapa', async () => {
+  const sbFetch = crearAlmacenOutbox([{ manifiesto: 'A', estado_entrega: 'pendiente' }]);
+  const mapa = await obtenerMuchosPorManifiesto(['A', 'NO-EXISTE'], { sbFetch });
+
+  assert.ok(mapa.has('A'));
+  assert.ok(!mapa.has('NO-EXISTE'));
+});
+
+test('obtenerMuchosPorManifiesto: usa UNA sola consulta GET, no una por manifiesto', async () => {
+  const sbFetch = crearAlmacenOutbox([
+    { manifiesto: 'A' }, { manifiesto: 'B' }, { manifiesto: 'C' },
+  ]);
+  await obtenerMuchosPorManifiesto(['A', 'B', 'C'], { sbFetch });
+  assert.equal(sbFetch._llamadasGet(), 1, 'debe resolver los 3 manifiestos en una sola consulta GET');
+});
+
+test('obtenerMuchosPorManifiesto: con más candidatos que tamanoLote, pagina sin perder ninguno', async () => {
+  const filas = [];
+  for (let i = 0; i < 7; i++) filas.push({ manifiesto: `M${i}`, payload_hash: `hash-${i}` });
+  const sbFetch = crearAlmacenOutbox(filas);
+  const ids = filas.map(f => f.manifiesto);
+
+  const mapa = await obtenerMuchosPorManifiesto(ids, { sbFetch, tamanoLote: 3 });
+
+  assert.equal(mapa.size, 7, 'ningún manifiesto debe perderse al dividir en lotes de 3');
+  for (const id of ids) assert.ok(mapa.has(id), `falta ${id} en el resultado`);
+  assert.equal(sbFetch._llamadasGet(), 3, '7 manifiestos en lotes de 3 deben ser ceil(7/3)=3 consultas GET');
+});
+
+test('obtenerMuchosPorManifiesto: deduplica manifiestos repetidos en la lista de entrada', async () => {
+  const sbFetch = crearAlmacenOutbox([{ manifiesto: 'A', payload_hash: 'hash-a' }]);
+  const mapa = await obtenerMuchosPorManifiesto(['A', 'A', 'A'], { sbFetch });
+  assert.equal(mapa.size, 1);
+  assert.equal(sbFetch._llamadasGet(), 1);
+});
+
+test('obtenerMuchosPorManifiesto: un error HTTP de Supabase (sbFetch → null) se propaga como excepción, NUNCA se interpreta como "sin filas"', async () => {
+  // Mismo contrato que el sbFetch global de index.js: null = error HTTP,
+  // [] = consulta exitosa sin resultados. Si esto se tratara como [], hasta
+  // `tamanoLote` manifiestos que SÍ tienen fila en el outbox parecerían
+  // "sin fila" y se reencolarían innecesariamente.
+  const sbFetchQueFalla = async () => null;
+  await assert.rejects(
+    () => obtenerMuchosPorManifiesto(['A', 'B', 'C'], { sbFetch: sbFetchQueFalla }),
+    /Supabase devolvió error/,
+  );
 });
 
 // ── listarListasParaEnvio ────────────────────────────────────────────────────

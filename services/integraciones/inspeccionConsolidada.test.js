@@ -9,7 +9,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { obtenerInspeccionConsolidada } from './inspeccionConsolidada.js';
+import { obtenerInspeccionConsolidada, prefetchConsolidacion } from './inspeccionConsolidada.js';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -250,5 +250,167 @@ describe('obtenerInspeccionConsolidada — manifiesto inexistente', () => {
     });
 
     assert.deepEqual(resultado, { encontrado: false });
+  });
+});
+
+// ── prefetchConsolidacion (batch) ────────────────────────────────────────────
+// sbFetch con filtrado real `in.(...)` por tabla, a diferencia de
+// makeSbFetch() de arriba (que solo enruta por tabla, sin filtrar, porque
+// las pruebas de obtenerInspeccionConsolidada de arriba siempre fijan una
+// sola fila por tabla). Acá sí importa: hay varios candidatos y hace falta
+// comprobar que cada uno recibe la fila que le corresponde.
+
+function makeSbFetchBatch({ cumplidos = [], solicitudes = [], empresas = [] } = {}) {
+  const llamadasPorTabla = {};
+  function enLista(valor, condicionIn) {
+    // condicionIn: "in.(a,b,c)"
+    const lista = condicionIn.slice(4, -1).split(',').map(decodeURIComponent);
+    return lista.includes(String(valor));
+  }
+  const sbFetch = async (path) => {
+    const [ruta, query] = path.split('?');
+    const params = new URLSearchParams(query ?? '');
+    if (ruta === '/cumplidos') {
+      llamadasPorTabla.cumplidos = (llamadasPorTabla.cumplidos || 0) + 1;
+      const cond = params.get('id');
+      return cumplidos.filter(f => enLista(f.id, cond));
+    }
+    if (ruta === '/solicitudes') {
+      llamadasPorTabla.solicitudes = (llamadasPorTabla.solicitudes || 0) + 1;
+      const cond = params.get('controlt_trip_number');
+      return solicitudes.filter(f => enLista(f.controlt_trip_number, cond));
+    }
+    if (ruta === '/empresas_cliente') {
+      llamadasPorTabla.empresas_cliente = (llamadasPorTabla.empresas_cliente || 0) + 1;
+      const cond = params.get('id');
+      return empresas.filter(f => enLista(f.id, cond));
+    }
+    throw new Error(`sbFetch fake: ruta no esperada: ${path}`);
+  };
+  sbFetch._llamadasPorTabla = llamadasPorTabla;
+  return sbFetch;
+}
+
+describe('prefetchConsolidacion', () => {
+  it('trae, en una sola consulta por tabla, la misma fila que las consultas individuales', async () => {
+    const sbFetch = makeSbFetchBatch({
+      cumplidos: [
+        { id: 'IN099999', manifiesto: 'ORD-9001', placa: 'XYZ987', empresa_cliente_id: null },
+        { id: 'IN077777', empresa_cliente_id: 'emp-9' },
+      ],
+      solicitudes: [
+        { id: 'sol-1', codigo_solicitud: 'SOL-001', estado: 'confirmado', empresa_cliente_id: 'emp-1', controlt_trip_number: 'IN018108' },
+      ],
+      empresas: [
+        { id: 'emp-1', razon_social: 'Cliente Demo S.A.S.' },
+        { id: 'emp-9', razon_social: 'Cliente Confirmado S.A.' },
+      ],
+    });
+
+    const prefetch = await prefetchConsolidacion(['IN018108', 'IN099999', 'IN077777'], { sbFetch });
+
+    assert.equal(prefetch.cumplidoPorId.get('IN099999').placa, 'XYZ987');
+    assert.equal(prefetch.cumplidoPorId.get('IN077777').empresa_cliente_id, 'emp-9');
+    assert.equal(prefetch.cumplidoPorId.has('IN018108'), false, 'IN018108 no tiene fila en cumplidos');
+
+    assert.equal(prefetch.solicitudPorTripNumber.get('IN018108').codigo_solicitud, 'SOL-001');
+    assert.equal(prefetch.solicitudPorTripNumber.has('IN099999'), false);
+
+    // empresas_cliente se resuelve para AMBOS ids encontrados (vía
+    // solicitud y vía cumplidos), en una sola consulta batch.
+    assert.equal(prefetch.empresaPorId.get('emp-1').razon_social, 'Cliente Demo S.A.S.');
+    assert.equal(prefetch.empresaPorId.get('emp-9').razon_social, 'Cliente Confirmado S.A.');
+
+    assert.equal(sbFetch._llamadasPorTabla.cumplidos, 1);
+    assert.equal(sbFetch._llamadasPorTabla.solicitudes, 1);
+    assert.equal(sbFetch._llamadasPorTabla.empresas_cliente, 1);
+  });
+
+  it('alimentando obtenerInspeccionConsolidada con prefetch, el resultado es idéntico al de la consulta individual', async () => {
+    const fixtures = {
+      cumplidos: [{
+        id: 'IN099999', manifiesto: 'ORD-9001', placa: 'XYZ987', conductor: 'Pedro Gómez',
+        conductor_tel: '3109876543', cliente: 'Cliente Histórico Ltda', empresa_cliente_id: null,
+        origen: 'Cali', destino: 'Bogotá', soap_paradas: [{ productos: [{ descripcion: 'Aceite Lubricante' }] }],
+      }],
+      solicitudes: [],
+      empresas: [],
+    };
+
+    const individual = await obtenerInspeccionConsolidada('IN099999', {
+      cache: makeCacheVacio(),
+      sbFetch: makeSbFetch(fixtures),
+      getTripDetail: async () => { throw new Error('SOAP caído (simulado)'); },
+      controltSbFetch: controltSbFetchFake,
+      extraerTelefono: extraerTelefonoFake,
+    });
+
+    const sbFetchBatch = makeSbFetchBatch(fixtures);
+    const prefetch = await prefetchConsolidacion(['IN099999'], { sbFetch: sbFetchBatch });
+    const viaPrefetch = await obtenerInspeccionConsolidada('IN099999', {
+      cache: makeCacheVacio(),
+      sbFetch: sbFetchBatch, // no debería usarse para cumplidos/solicitudes/empresas — ver aserción de llamadas abajo
+      getTripDetail: async () => { throw new Error('SOAP caído (simulado)'); },
+      controltSbFetch: controltSbFetchFake,
+      extraerTelefono: extraerTelefonoFake,
+      prefetch,
+    });
+
+    assert.deepEqual(viaPrefetch, individual);
+    // Las únicas llamadas a sbFetch fueron las del prefetch (1 por tabla) —
+    // obtenerInspeccionConsolidada() con `prefetch` no debe volver a
+    // consultar cumplidos/solicitudes/empresas_cliente por su cuenta.
+    assert.equal(sbFetchBatch._llamadasPorTabla.cumplidos, 1);
+    assert.equal(sbFetchBatch._llamadasPorTabla.solicitudes, 1);
+    assert.equal(sbFetchBatch._llamadasPorTabla.empresas_cliente, undefined, 'sin empresa_cliente_id, no debe consultarse empresas_cliente');
+  });
+
+  it('con más candidatos que tamanoLote, pagina sin perder ninguno', async () => {
+    const cumplidos = [];
+    for (let i = 0; i < 7; i++) cumplidos.push({ id: `M${i}`, placa: `P${i}` });
+    const sbFetch = makeSbFetchBatch({ cumplidos });
+
+    const prefetch = await prefetchConsolidacion(cumplidos.map(c => c.id), { sbFetch, tamanoLote: 3 });
+
+    assert.equal(prefetch.cumplidoPorId.size, 7, 'ningún candidato debe perderse al dividir en lotes de 3');
+    for (const c of cumplidos) assert.equal(prefetch.cumplidoPorId.get(c.id).placa, c.placa);
+    assert.equal(sbFetch._llamadasPorTabla.cumplidos, 3, '7 candidatos en lotes de 3 deben ser ceil(7/3)=3 consultas GET');
+  });
+
+  // Mismo contrato que el sbFetch global de index.js: null = error HTTP,
+  // [] = consulta exitosa sin resultados. Si un error se tratara como [],
+  // hasta `tamanoLote` manifiestos (que podrían ser "finalizados" — solo
+  // existen en cumplidos, no en cache.viajes.data) parecerían
+  // "encontrado: false" y desaparecerían de la sincronización sin ningún
+  // error visible.
+  it('un error HTTP de Supabase al consultar cumplidos se propaga como excepción, NUNCA se interpreta como "sin filas"', async () => {
+    const sbFetchQueFalla = async () => null;
+    await assert.rejects(
+      () => prefetchConsolidacion(['A', 'B'], { sbFetch: sbFetchQueFalla }),
+      /Supabase devolvió error al consultar cumplidos/,
+    );
+  });
+
+  it('un error HTTP de Supabase al consultar solicitudes se propaga como excepción, NUNCA se interpreta como "sin filas"', async () => {
+    const sbFetch = async (path) => {
+      if (path.startsWith('/cumplidos')) return []; // cumplidos ok, sin filas
+      return null; // solicitudes falla
+    };
+    await assert.rejects(
+      () => prefetchConsolidacion(['A', 'B'], { sbFetch }),
+      /Supabase devolvió error al consultar solicitudes/,
+    );
+  });
+
+  it('un error HTTP de Supabase al consultar empresas_cliente se propaga como excepción, NUNCA se interpreta como "sin filas"', async () => {
+    const sbFetch = async (path) => {
+      if (path.startsWith('/cumplidos')) return [{ id: 'A', empresa_cliente_id: 'emp-1' }];
+      if (path.startsWith('/solicitudes')) return [];
+      return null; // empresas_cliente falla
+    };
+    await assert.rejects(
+      () => prefetchConsolidacion(['A'], { sbFetch }),
+      /Supabase devolvió error al consultar empresas_cliente/,
+    );
   });
 });

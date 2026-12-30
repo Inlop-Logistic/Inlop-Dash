@@ -37,7 +37,21 @@
  * verificada — nunca debe usarse como creador de la inspección sin validar
  * su correspondencia con `users.cedula` en Portal V2 (responsabilidad de
  * Portal V2, fuera de alcance aquí).
+ *
+ * ── BATCH / `prefetch` (fase 1, auditoría consumo Supabase) ─────────────────
+ * `deps.prefetch`, si viene, es el resultado de prefetchConsolidacion() más
+ * abajo: mapas ya resueltos de cumplidos/solicitudes/empresas_cliente para
+ * VARIOS manifiestos a la vez (encolarCandidatos() los arma con 3 consultas
+ * en lote en vez de 3 por manifiesto). Cuando `prefetch` NO viene — el caso
+ * del GET individual /api/integraciones/inspecciones/:manifiesto, que sigue
+ * intacto — esta función sigue haciendo sus 3 consultas individuales
+ * exactamente como antes. getTripDetail() (SOAP) nunca se salta ni se
+ * batchea aquí: sigue siendo la única autoridad, llamada siempre, para
+ * cada manifiesto, con o sin prefetch.
  */
+import { chunk } from './lotes.js';
+
+const LOTE_IN_DEFAULT = 150;
 
 /**
  * @param {string} manifiesto — en realidad trip_number/codigo_controlt (ver nota arriba).
@@ -51,7 +65,7 @@
  * @returns {Promise<{encontrado: false} | object>}
  */
 export async function obtenerInspeccionConsolidada(manifiesto, deps) {
-  const { cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono } = deps;
+  const { cache, sbFetch, getTripDetail, controltSbFetch, extraerTelefono, prefetch } = deps;
 
   const incidencias = [];
   const trazabilidad = {};
@@ -62,13 +76,20 @@ export async function obtenerInspeccionConsolidada(manifiesto, deps) {
   ) || null;
 
   // ── 2. ¿Existe fila en cumplidos? (activo reciente o finalizado) ──
-  const cumplidoRows = await sbFetch(
-    `/cumplidos?id=eq.${encodeURIComponent(manifiesto)}` +
-    `&select=id,manifiesto,placa,conductor,conductor_tel,cliente,empresa_cliente_id,` +
-    `origen,destino,estado_controlt,estado_cumplido,fecha_viaje,fecha_finalizacion,soap_paradas` +
-    `&limit=1`
-  );
-  const cumplido = cumplidoRows?.[0] || null;
+  // Con prefetch (batch): el mapa ya trae esta fila, sin consulta
+  // individual. Sin prefetch (GET individual): igual que siempre.
+  let cumplido;
+  if (prefetch?.cumplidoPorId) {
+    cumplido = prefetch.cumplidoPorId.get(String(manifiesto)) || null;
+  } else {
+    const cumplidoRows = await sbFetch(
+      `/cumplidos?id=eq.${encodeURIComponent(manifiesto)}` +
+      `&select=id,manifiesto,placa,conductor,conductor_tel,cliente,empresa_cliente_id,` +
+      `origen,destino,estado_controlt,estado_cumplido,fecha_viaje,fecha_finalizacion,soap_paradas` +
+      `&limit=1`
+    );
+    cumplido = cumplidoRows?.[0] || null;
+  }
 
   if (!viajeActivo && !cumplido) {
     return { encontrado: false };
@@ -87,14 +108,19 @@ export async function obtenerInspeccionConsolidada(manifiesto, deps) {
   }
 
   // ── 4. Solicitud asociada (mismo patrón que GET /api/programacion/:id/solicitud) ──
-  const SOL_SELECT = [
-    'id', 'codigo_solicitud', 'external_ref', 'canal',
-    'empresa_cliente_id', 'agencia_id', 'agencia_nombre', 'estado',
-  ].join(',');
-  const sols = await sbFetch(
-    `/solicitudes?controlt_trip_number=eq.${encodeURIComponent(manifiesto)}&limit=1&select=${SOL_SELECT}`
-  );
-  const solicitud = sols?.[0] || null;
+  let solicitud;
+  if (prefetch?.solicitudPorTripNumber) {
+    solicitud = prefetch.solicitudPorTripNumber.get(String(manifiesto)) || null;
+  } else {
+    const SOL_SELECT = [
+      'id', 'codigo_solicitud', 'external_ref', 'canal',
+      'empresa_cliente_id', 'agencia_id', 'agencia_nombre', 'estado',
+    ].join(',');
+    const sols = await sbFetch(
+      `/solicitudes?controlt_trip_number=eq.${encodeURIComponent(manifiesto)}&limit=1&select=${SOL_SELECT}`
+    );
+    solicitud = sols?.[0] || null;
+  }
   if (solicitud) {
     trazabilidad.solicitud = 'solicitudes.controlt_trip_number';
   } else {
@@ -105,10 +131,14 @@ export async function obtenerInspeccionConsolidada(manifiesto, deps) {
   const empresaClienteId = solicitud?.empresa_cliente_id || cumplido?.empresa_cliente_id || null;
   let clienteNombre = null;
   if (empresaClienteId) {
-    const emp = await sbFetch(
-      `/empresas_cliente?id=eq.${encodeURIComponent(empresaClienteId)}&select=id,razon_social&limit=1`
-    );
-    clienteNombre = emp?.[0]?.razon_social || null;
+    if (prefetch?.empresaPorId) {
+      clienteNombre = prefetch.empresaPorId.get(String(empresaClienteId))?.razon_social || null;
+    } else {
+      const emp = await sbFetch(
+        `/empresas_cliente?id=eq.${encodeURIComponent(empresaClienteId)}&select=id,razon_social&limit=1`
+      );
+      clienteNombre = emp?.[0]?.razon_social || null;
+    }
     trazabilidad.cliente = solicitud?.empresa_cliente_id
       ? 'solicitudes.empresa_cliente_id → empresas_cliente'
       : 'cumplidos.empresa_cliente_id → empresas_cliente';
@@ -213,4 +243,104 @@ export async function obtenerInspeccionConsolidada(manifiesto, deps) {
     trazabilidad,
     incidencias,
   };
+}
+
+/**
+ * Prefetch batch de cumplidos + solicitudes + empresas_cliente para una
+ * LISTA de candidatos — una consulta por lote (no por manifiesto) y por
+ * tabla, en vez de hasta 3 consultas individuales por cada uno. Pensada
+ * para encolarCandidatos() (manifiestoSyncEmisor.js); el resultado se pasa
+ * como `deps.prefetch` a obtenerInspeccionConsolidada().
+ *
+ * Mismas columnas SELECT que las 3 consultas individuales que reemplaza
+ * (ver arriba). `controlt_trip_number` se agrega solo acá, en la consulta
+ * de solicitudes: hace falta para construir el mapa por trip_number,
+ * porque el filtro `in.(...)` puede devolver filas de varios manifiestos a
+ * la vez (la consulta individual no lo necesita: su `eq.` ya resuelve una
+ * sola fila conocida).
+ *
+ * getTripDetail() (SOAP) NO se toca ni se batchea aquí — sigue siendo
+ * responsabilidad exclusiva de obtenerInspeccionConsolidada(), llamada
+ * siempre, para cada manifiesto, con o sin este prefetch.
+ *
+ * @param {Array<string>} manifiestos
+ * @param {{ sbFetch: Function, tamanoLote?: number }} deps
+ * @returns {Promise<{
+ *   cumplidoPorId: Map<string, object>,
+ *   solicitudPorTripNumber: Map<string, object>,
+ *   empresaPorId: Map<string, object>,
+ * }>}
+ */
+export async function prefetchConsolidacion(manifiestos, { sbFetch, tamanoLote = LOTE_IN_DEFAULT } = {}) {
+  const unicos = Array.from(new Set((manifiestos || []).map(String).filter(Boolean)));
+
+  const cumplidoPorId = new Map();
+  for (const lote of chunk(unicos, tamanoLote)) {
+    const listaIn = lote.map(encodeURIComponent).join(',');
+    const filas = await sbFetch(
+      `/cumplidos?id=in.(${listaIn})` +
+      `&select=id,manifiesto,placa,conductor,conductor_tel,cliente,empresa_cliente_id,` +
+      `origen,destino,estado_controlt,estado_cumplido,fecha_viaje,fecha_finalizacion,soap_paradas`
+    );
+    // `null` = error HTTP de Supabase (ver contrato de sbFetch en index.js),
+    // nunca "0 filas" (eso es `[]`). Tratarlo como lista vacía haría que
+    // hasta `tamanoLote` manifiestos finalizados (que solo existen en
+    // cumplidos, no en cache.viajes.data) se vean como "encontrado: false"
+    // y desaparezcan de la sincronización de este tick sin ningún error
+    // reportado. Se propaga como excepción en su lugar.
+    if (filas === null) {
+      throw new Error(
+        `prefetchConsolidacion: Supabase devolvió error al consultar cumplidos ` +
+        `para un lote de ${lote.length} manifiesto(s) — ver log de Supabase arriba para el detalle`
+      );
+    }
+    for (const fila of filas) {
+      cumplidoPorId.set(String(fila.id), fila);
+    }
+  }
+
+  const SOL_SELECT_BATCH = [
+    'id', 'codigo_solicitud', 'external_ref', 'canal',
+    'empresa_cliente_id', 'agencia_id', 'agencia_nombre', 'estado',
+    'controlt_trip_number',
+  ].join(',');
+  const solicitudPorTripNumber = new Map();
+  for (const lote of chunk(unicos, tamanoLote)) {
+    const listaIn = lote.map(encodeURIComponent).join(',');
+    const filas = await sbFetch(
+      `/solicitudes?controlt_trip_number=in.(${listaIn})&select=${SOL_SELECT_BATCH}`
+    );
+    if (filas === null) {
+      throw new Error(
+        `prefetchConsolidacion: Supabase devolvió error al consultar solicitudes ` +
+        `para un lote de ${lote.length} manifiesto(s) — ver log de Supabase arriba para el detalle`
+      );
+    }
+    for (const fila of filas) {
+      // Una solicitud por trip_number — misma semántica que el limit=1 de
+      // la consulta individual: si hubiera más de una, se conserva la
+      // primera encontrada.
+      const clave = String(fila.controlt_trip_number);
+      if (!solicitudPorTripNumber.has(clave)) solicitudPorTripNumber.set(clave, fila);
+    }
+  }
+
+  const idsEmpresa = new Set();
+  for (const f of cumplidoPorId.values()) if (f.empresa_cliente_id) idsEmpresa.add(String(f.empresa_cliente_id));
+  for (const s of solicitudPorTripNumber.values()) if (s.empresa_cliente_id) idsEmpresa.add(String(s.empresa_cliente_id));
+
+  const empresaPorId = new Map();
+  for (const lote of chunk(Array.from(idsEmpresa), tamanoLote)) {
+    const listaIn = lote.map(encodeURIComponent).join(',');
+    const filas = await sbFetch(`/empresas_cliente?id=in.(${listaIn})&select=id,razon_social`);
+    if (filas === null) {
+      throw new Error(
+        `prefetchConsolidacion: Supabase devolvió error al consultar empresas_cliente ` +
+        `para un lote de ${lote.length} id(s) — ver log de Supabase arriba para el detalle`
+      );
+    }
+    for (const fila of filas) empresaPorId.set(String(fila.id), fila);
+  }
+
+  return { cumplidoPorId, solicitudPorTripNumber, empresaPorId };
 }
